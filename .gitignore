@@ -40,3 +40,10 @@ backups/
 *.log
 package-lock.json
 server.log
+
+# Local dev tooling
+.claude/
+.omc/
+
+# Third-party vendored projects
+pixel-agents/
