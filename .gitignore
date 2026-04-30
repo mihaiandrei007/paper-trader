@@ -1,0 +1,42 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.Python
+*.egg-info/
+dist/
+build/
+.eggs/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Data files (too large for git — use a separate data store)
+data/*.csv
+data/*.parquet
+data/*.h5
+
+# IDE
+.vscode/
+.idea/
+*.swp
+
+# Test / coverage artifacts
+.pytest_cache/
+.coverage
+htmlcov/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Local data store - excluded (21GB+)
+data/
+logs/
+backups/
+*.log
+package-lock.json
+server.log
