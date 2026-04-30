@@ -1,0 +1,42 @@
+# risk_config.yaml — Paper Trading Risk Configuration
+# Load with: RiskConfig.from_yaml("config/risk_config.yaml")
+# All percentages are expressed as decimals (0.01 = 1%).
+
+sizing:
+  # Position sizing method: "atr" or "fixed_fraction"
+  #   atr:            qty = (equity × risk_per_trade_pct) / (atr_multiplier × ATR)
+  #   fixed_fraction: qty = (equity × risk_per_trade_pct) / close_price
+  method: atr
+
+  # Fraction of total equity risked on a single trade (both methods)
+  risk_per_trade_pct: 0.01      # 1% per trade
+
+  # Stop-loss distance in ATR units (atr method only)
+  # A value of 2.0 means the theoretical stop is 2 × ATR below entry
+  atr_multiplier: 2.0
+
+limits:
+  # Maximum value of any single position as a fraction of total equity
+  max_position_pct: 0.05        # 5% — hard cap per symbol
+
+  # Maximum total gross exposure (sum of all |position values|) / equity
+  max_gross_exposure_pct: 0.95  # stay ≤ 95% invested; keep 5% cash buffer
+
+  # Maximum number of simultaneous open positions
+  max_open_positions: 20
+
+  # Halt ALL new long entries when portfolio drawdown exceeds this level
+  # Existing positions can still be exited
+  max_drawdown_pct: 0.20        # 20% drawdown triggers halt
+
+  # Disable short selling — only long positions and exits are generated
+  long_only: true
+
+filters:
+  # Minimum signal confidence to be considered (from SignalAgent)
+  # Signals below this threshold are discarded before sizing
+  min_confidence: 0.10          # 10%
+
+  # Minimum ATR as a fraction of price — filters out stale or illiquid symbols
+  # ATR/price < this value → symbol is too quiet to size meaningfully
+  min_atr_pct: 0.002            # 0.2% of price

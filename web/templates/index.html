@@ -1,0 +1,276 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Paper Trader — Train AI</title>
+<style>
+body { margin: 16px; background: #111; color: #ddd; font: 13px/1.5 monospace; }
+button { font: 13px monospace; padding: 4px 14px; margin-right: 6px; cursor: pointer; background: #222; color: #ddd; border: 1px solid #555; }
+button:hover { background: #333; }
+button:disabled { opacity: .4; cursor: default; }
+#status { display: inline-block; margin-left: 10px; font-weight: bold; }
+#stats { margin: 8px 0; font-size: 12px; color: #aaa; }
+#log { width: 100%; height: calc(100vh - 145px); background: #000; color: #bbb;
+       font: 12px/1.4 monospace; border: 1px solid #333; border-bottom: none; padding: 6px;
+       overflow-y: scroll; white-space: pre-wrap; word-break: break-all; box-sizing: border-box; }
+#cmd-line { display: flex; align-items: center; background: #000; border: 1px solid #333;
+            border-top: 1px solid #555; padding: 4px 6px; box-sizing: border-box; width: 100%; }
+#cmd-prompt { color: #4f4; font: 12px/1.4 monospace; margin-right: 6px; user-select: none; }
+#cmd-input { flex: 1; background: transparent; border: none; outline: none;
+             color: #eee; font: 12px/1.4 monospace; caret-color: #4f4; }
+</style>
+</head>
+<body>
+<div>
+  <button id="btn-start">Start Training</button>
+  <button id="btn-stop" disabled>Stop Training</button>
+  <span id="status">idle</span>
+</div>
+<div id="stats">episode: 0 | scenario: — | last: — | best: — | buffer: 0 | score: 0.00</div>
+<div id="log"></div>
+<div id="cmd-line">
+  <span id="cmd-prompt">$&nbsp;</span>
+  <input id="cmd-input" type="text" autocomplete="off" spellcheck="false" placeholder="type a command — help for list">
+</div>
+<script>
+var log      = document.getElementById('log');
+var stats    = document.getElementById('stats');
+var status   = document.getElementById('status');
+var btnStart = document.getElementById('btn-start');
+var btnStop  = document.getElementById('btn-stop');
+var es       = null;
+var ep = 0, buf = 0, scene = '—', grade = '—', bestGrade = '—', score = 0, policy = 'GA';
+var MAX_LINES = 800;
+var lineCount = 0;
+// Episode ordering buffer — episodes arrive out of order because 2 run in parallel
+var epBuffer = {};  // episode# → event data
+var nextEp   = 0;   // next episode# to log; 0 = not yet known
+
+function logEpisode(d) {
+  ep    = d.episode || ep;
+  scene = d.scenario || scene;
+  grade = d.grade || grade;
+  score = d.score != null ? d.score : score;
+  buf   = d.buffer_size != null ? d.buffer_size : buf;
+  updateStats();
+  appendLog(
+    '[ep ' + ep + '] ' + scene +
+    ' | grade=' + grade +
+    ' | score=' + (d.score != null ? d.score.toFixed(2) : '?') +
+    ' | fills=' + (d.fills || 0) +
+    ' | return=' + (d.total_return != null ? (d.total_return * 100).toFixed(2) + '%' : '?') +
+    (d.pressure != null ? ' | pressure=' + d.pressure.toFixed(2) : '') +
+    (d.epsilon  != null ? ' | eps=' + d.epsilon.toFixed(3) : '') +
+    ' | ' + policy,
+    policy === 'PPO' ? '#8ef' : null
+  );
+}
+
+function flushEpBuffer() {
+  var keys = Object.keys(epBuffer);
+  if (keys.length === 0) return;
+  // Init nextEp to the smallest buffered episode on first event
+  if (nextEp === 0) nextEp = Math.min.apply(null, keys.map(Number));
+  // Flush all consecutive episodes we have
+  while (epBuffer[nextEp]) {
+    logEpisode(epBuffer[nextEp]);
+    delete epBuffer[nextEp];
+    nextEp++;
+  }
+  // Safety: if a hole exists and buffer has grown beyond one batch (>4),
+  // skip the missing episode and resume from the next available one
+  keys = Object.keys(epBuffer);
+  if (keys.length > 4) {
+    nextEp = Math.min.apply(null, keys.map(Number));
+    flushEpBuffer();
+  }
+}
+
+function appendLog(text, color) {
+  var el = document.createElement('span');
+  el.textContent = text + '\n';
+  if (color) el.style.color = color;
+  log.appendChild(el);
+  lineCount++;
+  if (lineCount > MAX_LINES && log.firstChild) {
+    log.removeChild(log.firstChild);
+    lineCount = MAX_LINES;
+  }
+  log.scrollTop = log.scrollHeight;
+}
+
+function updateStats() {
+  stats.textContent =
+    'episode: ' + ep +
+    ' | scenario: ' + scene +
+    ' | last: ' + grade +
+    ' | best: ' + bestGrade +
+    ' | buffer: ' + buf +
+    ' | score: ' + score.toFixed(2) +
+    ' | policy: ' + policy;
+}
+
+function connectSSE() {
+  if (es) { es.close(); }
+  es = new EventSource('/stream');
+  es.onmessage = function(e) {
+    var d;
+    try { d = JSON.parse(e.data); } catch(ex) { return; }
+    var t = d.type;
+    if (t === 'train_episode') {
+      if (d.episode) { epBuffer[d.episode] = d; flushEpBuffer(); }
+    } else if (t === 'train_insight') {
+      appendLog('[insight] trend=' + (d.trend||'?') + (d.message ? ' | ' + d.message : ''));
+    } else if (t === 'train_error') {
+      appendLog('[ERROR] ' + d.message, '#f55');
+    } else if (t === 'demo_teaching') {
+      appendLog('[demo] teaching scenario: ' + d.scenario);
+    } else if (t === 'demo_progress') {
+      // progress updates suppressed — only start/stop shown
+    } else if (t === 'demo_done') {
+      // suppressed
+    } else if (t === 'error') {
+      appendLog('[ERROR] ' + d.message, '#f55');
+    } else if (t === 'bar') {
+      /* suppress bar-level noise from sim — only show significant events */
+    } else if (t === 'sb3_status') {
+      appendLog('[PPO] ' + d.message);
+    } else if (t === 'sb3_progress') {
+      appendLog('[PPO] step ' + d.steps + ' / ' + d.total_steps + '  (' + d.pct_done + '%)  mean_reward=' + d.mean_reward);
+    } else if (t === 'sb3_checkpoint') {
+      var isNewBest = Math.abs(d.mean_ep_reward - d.best_mean_reward) < 0.0005;
+      appendLog('[PPO checkpoint] step=' + d.steps + '  mean_ep_reward=' + d.mean_ep_reward + '  best=' + d.best_mean_reward, isNewBest ? '#ff0' : null);
+    } else if (t === 'sb3_done') {
+      appendLog('[PPO done] training complete — best_mean_reward=' + d.best_mean_reward + ' | type: sb3 activate', '#4f4');
+    } else if (t === 'sb3_error') {
+      appendLog('[PPO ERROR] ' + d.message, '#f55');
+    }
+  };
+  es.onerror = function() {
+    appendLog('[sse] connection lost — retrying...');
+  };
+}
+
+btnStart.onclick = function() {
+  fetch('/train/status').then(function(r){ return r.json(); }).then(function(s){
+    if (s.running) {
+      appendLog('[info] already running');
+      btnStart.disabled = true;
+      btnStop.disabled  = false;
+      status.textContent = 'TRAINING';
+      return;
+    }
+    fetch('/train/start', {method:'POST'}).then(function(r){ return r.json(); }).then(function(data){
+      if (data.started) {
+        epBuffer = {}; nextEp = 0;  // reset ordering buffer on fresh start
+        status.textContent = 'TRAINING';
+        btnStart.disabled  = true;
+        btnStop.disabled   = false;
+        appendLog('[info] training started | buffer=' + (data.buffer_size || 0));
+      } else {
+        appendLog('[info] ' + (data.reason || 'not started'));
+      }
+    });
+  });
+};
+
+btnStop.onclick = function() {
+  fetch('/train/stop', {method:'POST'}).then(function(r){ return r.json(); }).then(function(data){
+    status.textContent = 'idle';
+    btnStart.disabled  = false;
+    btnStop.disabled   = true;
+    appendLog('[info] stop requested');
+  });
+};
+
+/* poll train status every 5s to sync button state */
+function pollStatus() {
+  fetch('/train/status').then(function(r){ return r.json(); }).then(function(s){
+    // Only sync ep/scene/grade from poll when NOT running — avoids the
+    // stats bar jumping ahead of the log (server increments episode at
+    // START of each run, but SSE fires at END, so poll reads a future value)
+    if (!s.running) {
+      ep    = s.episode      || ep;
+      scene = s.current_scene|| scene;
+      grade     = s.last_grade  || grade;
+      bestGrade = s.best_grade  || bestGrade;
+    } else {
+      // Still update best_grade while running — it can improve without an SSE event
+      bestGrade = s.best_grade  || bestGrade;
+    }
+    buf    = s.buffer_size  || buf;
+    policy = s.policy_mode  || policy;
+    updateStats();
+    if (s.running) {
+      status.textContent = 'TRAINING';
+      btnStart.disabled  = true;
+      btnStop.disabled   = false;
+    } else {
+      status.textContent = 'idle';
+      btnStart.disabled  = false;
+      btnStop.disabled   = true;
+    }
+  }).catch(function(){});
+  setTimeout(pollStatus, 5000);
+}
+
+connectSSE();
+pollStatus();
+
+// ── Command prompt ────────────────────────────────────────────────────────
+var cmdInput   = document.getElementById('cmd-input');
+var cmdHistory = [];
+var cmdHistPos = -1;
+
+function sendCommand(cmd) {
+  appendLog('\x1b$ ' + cmd);  // echo command as "$ cmd"
+  appendLog('');               // blank line for readability
+  fetch('/cmd', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({command: cmd})
+  }).then(function(r){ return r.json(); }).then(function(resp){
+    if (resp.output) appendLog(resp.output);
+  }).catch(function(e){ appendLog('[error] ' + e); });
+}
+
+// Reformat "$ cmd" echo lines with green prompt color
+var _origAppendLog = appendLog;
+appendLog = function(text, color) {
+  if (text.startsWith('\x1b$ ')) {
+    _origAppendLog('$ ' + text.slice(3), '#4f4');
+  } else {
+    _origAppendLog(text, color);
+  }
+};
+
+cmdInput.addEventListener('keydown', function(e) {
+  if (e.key === 'Enter') {
+    var cmd = this.value.trim();
+    if (!cmd) return;
+    cmdHistory.unshift(cmd);
+    if (cmdHistory.length > 50) cmdHistory.pop();
+    cmdHistPos = -1;
+    this.value = '';
+    sendCommand(cmd);
+  } else if (e.key === 'ArrowUp') {
+    e.preventDefault();
+    if (cmdHistPos < cmdHistory.length - 1) {
+      cmdHistPos++;
+      this.value = cmdHistory[cmdHistPos];
+    }
+  } else if (e.key === 'ArrowDown') {
+    e.preventDefault();
+    if (cmdHistPos > 0) { cmdHistPos--; this.value = cmdHistory[cmdHistPos]; }
+    else { cmdHistPos = -1; this.value = ''; }
+  }
+});
+
+// Click anywhere on the page to refocus the command input
+document.addEventListener('click', function(e) {
+  if (e.target !== cmdInput) cmdInput.focus();
+});
+cmdInput.focus();
+</script>
+</body>
+</html>
