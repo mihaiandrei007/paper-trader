@@ -47,3 +47,6 @@ server.log
 
 # Third-party vendored projects
 pixel-agents/
+
+# AI assistant project notes (internal only)
+CLAUDE.md
