@@ -68,44 +68,123 @@ DEFAULT_UNIVERSE = [
 
 app = Flask(__name__, template_folder="templates", static_folder="static")
 
-# ── Authentication ────────────────────────────────────────────────────────────
+# ── Authentication (fail CLOSED) ──────────────────────────────────────────────
 #
-# The dashboard can start/stop training and issue arbitrary commands via /cmd,
-# so it must never be reachable from the network without a shared secret.
+# The dashboard can start/stop training, download data and — via /cmd — drive the
+# SB3/teacher control commands, so it is a remote-code-execution surface. It must
+# NEVER be reachable from the network without a shared secret.
 #
-#   DASHBOARD_TOKEN=<secret> python web/app.py     → binds 0.0.0.0, token required
-#   python web/app.py                              → binds 127.0.0.1, no token
+# Audit C5 fix — the old gate was opt-OUT and failed OPEN: an empty DASHBOARD_TOKEN
+# disabled auth entirely while DASHBOARD_HOST could still bind 0.0.0.0, which put a
+# fully-controllable, unauthenticated instance on the public internet (Hetzner).
 #
-# First browser visit: http://<host>:5000/?token=<secret>
-# A valid ?token= is promoted to an HttpOnly cookie, so the SSE stream and all
-# fetch() calls in the dashboard JS authenticate transparently afterwards.
+# New behaviour:
+#   • DASHBOARD_TOKEN unset/empty  → FAIL CLOSED. Mutating / control / command /
+#     SSE endpoints return 503 (service refuses to expose them without a secret).
+#     Only read-only/status views remain, and the server binds 127.0.0.1 *only*
+#     (DASHBOARD_HOST is ignored without a token — never 0.0.0.0 unauthenticated).
+#   • DASHBOARD_TOKEN set          → every mutating / control / command / SSE
+#     request must carry the token (constant-time compared). 401 if missing/blank,
+#     403 if wrong. A valid ?token= is promoted to an HttpOnly same-site cookie so
+#     the SSE stream and dashboard fetch() calls authenticate transparently after.
+#   • /cmd (the command terminal) is additionally OFF by default: it needs BOTH a
+#     token AND an explicit DASHBOARD_ENABLE_CMD=1 opt-in, else it returns 403.
+#
+# Token may be supplied via: ?token=, Authorization: Bearer <t>, X-Auth-Token, or
+# the pt_auth cookie. Config is read per-request (not cached at import) so tests
+# and live env changes take effect without re-importing the module.
 
-DASHBOARD_TOKEN = os.environ.get("DASHBOARD_TOKEN", "").strip()
-_AUTH_COOKIE    = "pt_auth"
+_AUTH_COOKIE = "pt_auth"
+
+# Endpoints whose VIEW is safe to expose read-only on localhost without a token.
+# Everything NOT in this set is treated as mutating/control and requires auth.
+_READONLY_ENDPOINTS = frozenset({
+    "index",            # GET /            — serve dashboard shell (no data)
+    "run_status",       # GET /run/status
+    "run_report",       # GET /run/report
+    "data_cached",      # GET /data/cached
+    "data_cached_intraday",  # GET /data/cached_intraday
+    "memory_report",    # GET /memory/report
+    "train_status",     # GET /train/status
+    "train_log",        # GET /train/log
+    "static",           # static assets (css/js)
+})
+
+# The command terminal — auth AND an explicit enable-flag are both required.
+_CMD_ENDPOINT = "run_command"   # POST /cmd
 
 
-@app.before_request
-def _require_token():
-    if not DASHBOARD_TOKEN:
-        return None   # local mode — server binds to localhost only (see entry point)
-    supplied = (
+def _configured_token() -> str:
+    """Read DASHBOARD_TOKEN fresh each request (empty string when unset)."""
+    return os.environ.get("DASHBOARD_TOKEN", "").strip()
+
+
+def _cmd_enabled() -> bool:
+    """The /cmd terminal stays OFF unless explicitly opted-in via env flag."""
+    return os.environ.get("DASHBOARD_ENABLE_CMD", "").strip() in ("1", "true", "True", "yes")
+
+
+def _supplied_token() -> str:
+    """Extract a caller-supplied token from any accepted transport."""
+    auth = request.headers.get("Authorization", "")
+    if auth.startswith("Bearer "):
+        return auth[len("Bearer "):].strip()
+    return (
         request.args.get("token")
         or request.headers.get("X-Auth-Token")
         or request.cookies.get(_AUTH_COOKIE)
         or ""
     )
-    if hmac.compare_digest(supplied, DASHBOARD_TOKEN):
-        return None
-    return Response(
-        "Unauthorized — open /?token=<DASHBOARD_TOKEN> or send X-Auth-Token.",
-        status=401, mimetype="text/plain",
-    )
+
+
+@app.before_request
+def _require_token():
+    endpoint  = request.endpoint or ""
+    token     = _configured_token()
+    is_cmd    = (endpoint == _CMD_ENDPOINT)
+    read_only = (endpoint in _READONLY_ENDPOINTS) and not is_cmd
+
+    # ── No token configured → FAIL CLOSED on everything except read-only views.
+    if not token:
+        if read_only:
+            return None   # localhost-only viewing (entry point pins host to 127.0.0.1)
+        # /cmd, all mutating/control endpoints and the SSE stream are unreachable.
+        return Response(
+            "Service unavailable: control endpoints are disabled because "
+            "DASHBOARD_TOKEN is not set. Set DASHBOARD_TOKEN to enable them.",
+            status=503, mimetype="text/plain",
+        )
+
+    # ── Token configured → enforce it on every non-readonly endpoint.
+    if not read_only:
+        supplied = _supplied_token()
+        if not supplied:
+            return Response(
+                "Unauthorized — supply the token via ?token=, "
+                "Authorization: Bearer <token>, or X-Auth-Token.",
+                status=401, mimetype="text/plain",
+            )
+        if not hmac.compare_digest(supplied, token):
+            return Response("Forbidden — invalid token.",
+                            status=403, mimetype="text/plain")
+
+        # /cmd needs the extra explicit opt-in on top of a valid token.
+        if is_cmd and not _cmd_enabled():
+            return Response(
+                "Forbidden — the command terminal is disabled. "
+                "Set DASHBOARD_ENABLE_CMD=1 (in addition to a token) to enable it.",
+                status=403, mimetype="text/plain",
+            )
+
+    return None
 
 
 @app.after_request
 def _set_auth_cookie(resp: Response) -> Response:
-    if DASHBOARD_TOKEN and request.args.get("token") == DASHBOARD_TOKEN:
-        resp.set_cookie(_AUTH_COOKIE, DASHBOARD_TOKEN, httponly=True, samesite="Lax")
+    token = _configured_token()
+    if token and request.args.get("token") and \
+            hmac.compare_digest(request.args.get("token", ""), token):
+        resp.set_cookie(_AUTH_COOKIE, token, httponly=True, samesite="Lax")
     return resp
 
 CACHE_DIR    = _ROOT / "data" / "yfinance"
@@ -1222,11 +1301,22 @@ def run_command() -> Response:
 # ── Entry point ───────────────────────────────────────────────────────────────
 
 if __name__ == "__main__":
-    # Expose to the network ONLY when a token is set (or host explicitly forced).
-    # An unauthenticated dashboard on 0.0.0.0 lets anyone on the internet drive
-    # the trainer through /cmd — this happened on the Hetzner deployment.
-    host = os.environ.get("DASHBOARD_HOST") or ("0.0.0.0" if DASHBOARD_TOKEN else "127.0.0.1")
-    if not DASHBOARD_TOKEN and host not in ("127.0.0.1", "localhost"):
-        print("WARNING: dashboard exposed without DASHBOARD_TOKEN — anyone can control it.")
+    # FAIL CLOSED on the network bind too (audit C5):
+    #   • With a token  → honour DASHBOARD_HOST (default 0.0.0.0 so it's reachable).
+    #   • Without one    → IGNORE DASHBOARD_HOST entirely and pin to 127.0.0.1, so an
+    #     unauthenticated instance can never land on 0.0.0.0. (Even if it somehow did,
+    #     before_request still refuses every control/command/SSE endpoint with 503.)
+    _token = _configured_token()
+    if _token:
+        host = os.environ.get("DASHBOARD_HOST") or "0.0.0.0"
+    else:
+        host = "127.0.0.1"
+        _wanted = (os.environ.get("DASHBOARD_HOST") or "").strip()
+        if _wanted and _wanted not in ("127.0.0.1", "localhost"):
+            print(f"WARNING: DASHBOARD_HOST={_wanted} ignored — refusing to bind a "
+                  f"public interface without DASHBOARD_TOKEN. Forcing 127.0.0.1.")
+        print("WARNING: DASHBOARD_TOKEN is not set — control/command endpoints are "
+              "DISABLED and the server is bound to localhost only. "
+              "Set DASHBOARD_TOKEN to enable full functionality.")
     print(f"Paper Trader dashboard: http://127.0.0.1:5000  (host={host})")
     app.run(debug=False, threaded=True, port=5000, host=host)
