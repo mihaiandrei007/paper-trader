@@ -457,22 +457,51 @@ class IndicatorEngine:
         Returns a dict of indicator DataFrames, each shaped (time × symbol).
         Keys: rsi, macd, macd_signal, sma_short, sma_long, atr, volatility
         """
-        close = ohlcv["close"]
-        high  = ohlcv["high"]
-        low   = ohlcv["low"]
+        close  = ohlcv["close"]
+        high   = ohlcv["high"]
+        low    = ohlcv["low"]
+        volume = ohlcv["volume"]
 
         macd_line, macd_sig = self._macd(
             close, settings.macd_fast, settings.macd_slow, settings.macd_signal
         )
+        rsi = self._rsi(close, settings.rsi_period)
+
+        # Lookback returns — true momentum inputs (Jegadeesh-Titman style),
+        # not the SMA-gap proxies the strategies had to fall back on before.
+        ret_5d  = close.pct_change(5)
+        ret_20d = close.pct_change(20)
+        ret_60d = close.pct_change(60)
+
+        # Volume surge vs its own 20-bar average
+        vol_ratio = volume / volume.rolling(20).mean().replace(0, np.nan)
+
+        # Cross-sectional features: each bar, rank/standardise ACROSS symbols
+        # (axis=1). Rank-based features are far more stationary across regimes
+        # than absolute values and are market-neutral by construction.
+        # NOTE: these are extra features_df columns only — LearningAgent's
+        # DEFAULT_FEATURES is a fixed list, so the PPO observation space (and
+        # the trained model) are unaffected until Stage 5 opts in explicitly.
+        rsi_xs_mean = rsi.mean(axis=1)
+        rsi_xs_std  = rsi.std(axis=1).replace(0, np.nan)
 
         return {
-            "rsi":         self._rsi(close, settings.rsi_period),
-            "macd":        macd_line,
-            "macd_signal": macd_sig,
-            "sma_short":   close.rolling(settings.sma_short).mean(),
-            "sma_long":    close.rolling(settings.sma_long).mean(),
-            "atr":         self._atr(high, low, close, settings.atr_period),
-            "volatility":  close.pct_change().rolling(settings.vol_window).std(),
+            "rsi":            rsi,
+            "macd":           macd_line,
+            "macd_signal":    macd_sig,
+            "sma_short":      close.rolling(settings.sma_short).mean(),
+            "sma_long":       close.rolling(settings.sma_long).mean(),
+            "atr":            self._atr(high, low, close, settings.atr_period),
+            "volatility":     close.pct_change().rolling(settings.vol_window).std(),
+            # Lookback returns
+            "ret_5d":         ret_5d,
+            "ret_20d":        ret_20d,
+            "ret_60d":        ret_60d,
+            # Cross-sectional ranks (1.0 = top of universe this bar)
+            "rank_ret_20d":   ret_20d.rank(axis=1, pct=True),
+            "rank_ret_60d":   ret_60d.rank(axis=1, pct=True),
+            "rank_vol_ratio": vol_ratio.rank(axis=1, pct=True),
+            "zscore_rsi":     rsi.sub(rsi_xs_mean, axis=0).div(rsi_xs_std, axis=0),
         }
 
     @staticmethod

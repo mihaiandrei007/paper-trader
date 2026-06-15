@@ -51,6 +51,13 @@ class RiskConfig:
     min_confidence: float = 0.25    # blended 8-strategy confidence averages 0.1-0.4; 0.52 blocked all trades
     min_atr_pct:    float = 0.002   # drop symbols where ATR < 0.2% of price
 
+    # Stop-loss (0.0 = disabled — keeps TradingEnv/PPO dynamics unchanged).
+    # ATR-scaled to match the sizing assumption: _size_positions already risks
+    # risk_per_trade_pct against an atr_multiplier × ATR stop distance, but
+    # without an actual stop order that risk was unbounded. Enable to close it.
+    stop_loss_atr_mult: float = 0.0    # exit when price moves this many ATRs against the anchor
+    trailing_stop:      bool  = True   # True: anchor follows best close since entry; False: anchor = entry
+
     @classmethod
     def from_yaml(cls, path: str | Path) -> "RiskConfig":
         """Load config from YAML. Requires pyyaml: pip install pyyaml."""
@@ -63,6 +70,7 @@ class RiskConfig:
         s  = d.get("sizing",  {})
         lm = d.get("limits",  {})
         fi = d.get("filters", {})
+        st = d.get("stops",   {})
         return cls(
             sizing_method          = s.get("method",              cls.sizing_method),
             risk_per_trade_pct     = s.get("risk_per_trade_pct",  cls.risk_per_trade_pct),
@@ -74,6 +82,8 @@ class RiskConfig:
             long_only              = lm.get("long_only",              cls.long_only),
             min_confidence         = fi.get("min_confidence",         cls.min_confidence),
             min_atr_pct            = fi.get("min_atr_pct",            cls.min_atr_pct),
+            stop_loss_atr_mult     = st.get("atr_mult",                cls.stop_loss_atr_mult),
+            trailing_stop          = st.get("trailing",                cls.trailing_stop),
         )
 
     @classmethod
@@ -145,11 +155,17 @@ class RiskManagementAgent:
         # Prevents slow-bleed scenarios where HWM keeps getting reset to lower and
         # lower equity, silently accepting catastrophic losses.
         self._HWM_FLOOR_PCT  = 0.50             # HWM reset can't go below 50% of initial
+        # Stop-loss anchors: symbol → (position_sign, anchor_price).
+        # Longs anchor at the highest close since entry (trailing) or entry price
+        # (static); shorts mirror with the lowest close. Rebuilt from the
+        # portfolio every bar, so restarts/desyncs self-heal.
+        self._stop_anchor: dict[str, tuple[int, float]] = {}
 
     def reset(self) -> None:
-        """Reset HWM and halt state. Call between independent backtest episodes."""
+        """Reset HWM, halt and stop state. Call between independent backtest episodes."""
         self._peak_equity = self._initial_equity
         self._halt_bars   = 0
+        self._stop_anchor.clear()
 
     # ── Public Interface ──────────────────────────────────────────────────────
 
@@ -194,8 +210,6 @@ class RiskManagementAgent:
         """
         cfg         = risk_config or self._config
         signals_df  = self._validate_signals_df(signals_df)
-        if signals_df.empty:
-            return []
 
         equity = portfolio_state.total_value
 
@@ -214,6 +228,18 @@ class RiskManagementAgent:
             self._halt_bars   = 0
             self._peak_equity = max(self._peak_equity, equity)
 
+        # Stage 0 — stop-loss exits. Run BEFORE signal processing and even on
+        # bars with no signals: a breached stop must fire regardless of what
+        # the strategies think. Stopped symbols are excluded from this bar's
+        # signals so the exit isn't duplicated and the symbol isn't immediately
+        # re-entered on the same bar that stopped it out.
+        stop_orders = self._check_stops(portfolio_state, market_state, cfg)
+        if stop_orders:
+            stopped    = {o.symbol for o in stop_orders}
+            signals_df = signals_df[~signals_df.index.isin(stopped)]
+        if signals_df.empty:
+            return stop_orders
+
         status   = self._compute_status(portfolio_state, cfg)
         prices   = market_state.prices
         features = market_state.features
@@ -221,7 +247,7 @@ class RiskManagementAgent:
         # Stage 1 — filter (all vectorized)
         candidates = self._filter_signals(signals_df, portfolio_state, market_state, cfg, status)
         if candidates.empty:
-            return []
+            return stop_orders
 
         # Stage 2 — size entries; exits get qty=0 here, filled from position in Stage 4
         sized = self._size_positions(candidates, prices, features, equity, cfg)
@@ -234,8 +260,9 @@ class RiskManagementAgent:
         is_entry = sized > 0
         sized    = sized.where(~is_entry, other=sized.clip(upper=cap_qty))
 
-        # Stage 4 — portfolio-level gates + emit OrderEvents (sequential)
-        return self._build_orders(
+        # Stage 4 — portfolio-level gates + emit OrderEvents (sequential).
+        # Stop exits go first so the broker frees that exposure before entries.
+        return stop_orders + self._build_orders(
             sized, candidates["signal"], portfolio_state,
             prices, equity, cfg, status, market_state.timestamp,
         )
@@ -243,6 +270,85 @@ class RiskManagementAgent:
     def check_portfolio_limits(self, portfolio_state: PortfolioState) -> RiskStatus:
         """Return current risk metrics without modifying any state."""
         return self._compute_status(portfolio_state, self._config)
+
+    # ── Internal: stop-loss exits ─────────────────────────────────────────────
+
+    def _check_stops(
+        self,
+        portfolio_state: PortfolioState,
+        market_state:    MarketState,
+        cfg:             RiskConfig,
+    ) -> list[OrderEvent]:
+        """
+        ATR stop-loss: emit forced exit orders for positions whose stop is hit.
+
+        Anchor semantics:
+          trailing_stop=True  → anchor = best close since entry (peak for longs,
+                                trough for shorts); the stop follows the trade.
+          trailing_stop=False → anchor = entry price (static stop).
+
+        Trigger (mirrors the sizing assumption in _size_positions):
+          long :  close < anchor − stop_loss_atr_mult × ATR
+          short:  close > anchor + stop_loss_atr_mult × ATR
+
+        Anchors are rebuilt from the live portfolio every bar — closed or
+        flipped positions self-heal without needing fill notifications.
+        Symbols with NaN/zero price or ATR are skipped (no blind exits on
+        bad data bars).
+        """
+        if cfg.stop_loss_atr_mult <= 0:
+            if self._stop_anchor:
+                self._stop_anchor.clear()
+            return []
+
+        positions = portfolio_state.positions
+        close     = market_state.prices["close"]
+        features  = market_state.features
+        atr       = features["atr"] if "atr" in features.columns else None
+        if atr is None:
+            return []
+
+        # Drop anchors for positions that no longer exist
+        for sym in list(self._stop_anchor):
+            pos = positions.get(sym)
+            if pos is None or abs(pos.quantity) < 1e-9:
+                del self._stop_anchor[sym]
+
+        ts = market_state.timestamp
+        ts = ts.to_pydatetime() if hasattr(ts, "to_pydatetime") else ts
+
+        orders: list[OrderEvent] = []
+        for sym, pos in positions.items():
+            if abs(pos.quantity) < 1e-9:
+                continue
+            px = float(close.get(sym, np.nan))
+            av = float(atr.get(sym, np.nan))
+            if not (px > 0) or px != px or not (av > 0) or av != av:
+                continue   # NaN-safe: skip symbols without a usable bar
+
+            sign = 1 if pos.quantity > 0 else -1
+            prev_sign, anchor = self._stop_anchor.get(sym, (sign, pos.avg_cost))
+            if prev_sign != sign:
+                anchor = pos.avg_cost   # position flipped since last bar — re-anchor
+
+            if cfg.trailing_stop:
+                anchor = max(anchor, px) if sign > 0 else min(anchor, px)
+            self._stop_anchor[sym] = (sign, anchor)
+
+            stop_distance = cfg.stop_loss_atr_mult * av
+            breached = (px < anchor - stop_distance) if sign > 0 \
+                       else (px > anchor + stop_distance)
+            if breached:
+                orders.append(OrderEvent(
+                    timestamp  = ts,
+                    symbol     = sym,
+                    order_type = OrderType.MARKET,
+                    direction  = Direction.SHORT if sign > 0 else Direction.LONG,
+                    quantity   = abs(pos.quantity),
+                ))
+                del self._stop_anchor[sym]
+
+        return orders
 
     # ── Internal: status ──────────────────────────────────────────────────────
 

@@ -32,6 +32,15 @@ limits:
   # Disable short selling — only long positions and exits are generated
   long_only: true
 
+stops:
+  # ATR-scaled stop-loss — makes the sizing assumption real: sizing already
+  # risks risk_per_trade_pct against an atr_multiplier × ATR stop distance,
+  # but until now no actual stop order existed. Set atr_mult: 0.0 to disable.
+  atr_mult: 2.0
+  # true  = trailing (anchor follows the best close since entry)
+  # false = static  (anchor stays at the entry price)
+  trailing: true
+
 filters:
   # Minimum signal confidence to be considered (from SignalAgent)
   # Signals below this threshold are discarded before sizing

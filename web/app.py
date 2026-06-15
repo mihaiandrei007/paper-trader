@@ -26,7 +26,9 @@ Usage:
 
 from __future__ import annotations
 
+import hmac
 import json
+import os
 import queue
 import sys
 import threading
@@ -65,6 +67,46 @@ DEFAULT_UNIVERSE = [
 ]
 
 app = Flask(__name__, template_folder="templates", static_folder="static")
+
+# ── Authentication ────────────────────────────────────────────────────────────
+#
+# The dashboard can start/stop training and issue arbitrary commands via /cmd,
+# so it must never be reachable from the network without a shared secret.
+#
+#   DASHBOARD_TOKEN=<secret> python web/app.py     → binds 0.0.0.0, token required
+#   python web/app.py                              → binds 127.0.0.1, no token
+#
+# First browser visit: http://<host>:5000/?token=<secret>
+# A valid ?token= is promoted to an HttpOnly cookie, so the SSE stream and all
+# fetch() calls in the dashboard JS authenticate transparently afterwards.
+
+DASHBOARD_TOKEN = os.environ.get("DASHBOARD_TOKEN", "").strip()
+_AUTH_COOKIE    = "pt_auth"
+
+
+@app.before_request
+def _require_token():
+    if not DASHBOARD_TOKEN:
+        return None   # local mode — server binds to localhost only (see entry point)
+    supplied = (
+        request.args.get("token")
+        or request.headers.get("X-Auth-Token")
+        or request.cookies.get(_AUTH_COOKIE)
+        or ""
+    )
+    if hmac.compare_digest(supplied, DASHBOARD_TOKEN):
+        return None
+    return Response(
+        "Unauthorized — open /?token=<DASHBOARD_TOKEN> or send X-Auth-Token.",
+        status=401, mimetype="text/plain",
+    )
+
+
+@app.after_request
+def _set_auth_cookie(resp: Response) -> Response:
+    if DASHBOARD_TOKEN and request.args.get("token") == DASHBOARD_TOKEN:
+        resp.set_cookie(_AUTH_COOKIE, DASHBOARD_TOKEN, httponly=True, samesite="Lax")
+    return resp
 
 CACHE_DIR    = _ROOT / "data" / "yfinance"
 CACHE_DIR_1H = _ROOT / "data" / "yfinance_1h"
@@ -1180,5 +1222,11 @@ def run_command() -> Response:
 # ── Entry point ───────────────────────────────────────────────────────────────
 
 if __name__ == "__main__":
-    print("Paper Trader dashboard: http://127.0.0.1:5000")
-    app.run(debug=False, threaded=True, port=5000, host="0.0.0.0")
+    # Expose to the network ONLY when a token is set (or host explicitly forced).
+    # An unauthenticated dashboard on 0.0.0.0 lets anyone on the internet drive
+    # the trainer through /cmd — this happened on the Hetzner deployment.
+    host = os.environ.get("DASHBOARD_HOST") or ("0.0.0.0" if DASHBOARD_TOKEN else "127.0.0.1")
+    if not DASHBOARD_TOKEN and host not in ("127.0.0.1", "localhost"):
+        print("WARNING: dashboard exposed without DASHBOARD_TOKEN — anyone can control it.")
+    print(f"Paper Trader dashboard: http://127.0.0.1:5000  (host={host})")
+    app.run(debug=False, threaded=True, port=5000, host=host)

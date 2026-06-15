@@ -105,10 +105,16 @@ def load_ppo_policy() -> Optional[Any]:
         return None
 
 
-def build_ga_signal_agent() -> SignalAgent:
-    """Build the standard 12-strategy GA agent (matches teacher_agent)."""
+def build_ga_signal_agent(include_xs_momentum: bool = False) -> SignalAgent:
+    """
+    Build the standard 12-strategy GA agent (matches teacher_agent).
+
+    include_xs_momentum=True appends CrossSectionalReturnMomentum (true
+    Jegadeesh-Titman lookback-return momentum) as a 13th strategy — used by
+    scripts/ab_strategy_upgrades.py to measure its marginal contribution.
+    """
     s = Settings()
-    return SignalAgent(
+    strategies: list = [
         SMACrossoverStrategy(rsi_overbought=s.rsi_overbought,
                              rsi_oversold=s.rsi_oversold,
                              max_gap_pct=s.max_gap_pct),
@@ -124,8 +130,11 @@ def build_ga_signal_agent() -> SignalAgent:
         VolatilityRegimeStrategy(),
         PriceMACDDivergenceStrategy(),
         CrossSectionalMomentumStrategy(),
-        epsilon=0.0,   # deterministic for reproducible backtest
-    )
+    ]
+    if include_xs_momentum:
+        from agents.cross_sectional_strategies import CrossSectionalReturnMomentum
+        strategies.append(CrossSectionalReturnMomentum())
+    return SignalAgent(*strategies, epsilon=0.0)   # deterministic for reproducible backtest
 
 
 # ── Buy-and-Hold "policy" ─────────────────────────────────────────────────────
@@ -154,11 +163,12 @@ class BuyAndHoldPolicy:
 # ── Single backtest run ───────────────────────────────────────────────────────
 
 def run_backtest_episode(
-    policy:     Any,
-    n_bars:     int = 500,
-    seed:       int = 42,
-    use_hourly: bool = False,
-    verbose:    bool = False,
+    policy:      Any,
+    n_bars:      int = 500,
+    seed:        int = 42,
+    use_hourly:  bool = False,
+    verbose:     bool = False,
+    risk_config: Optional[RiskConfig] = None,
 ) -> dict:
     """
     Run one episode with the given policy on real held-out data.
@@ -180,7 +190,8 @@ def run_backtest_episode(
     mda.load()
 
     # Stage 2 realistic execution + standard risk management
-    risk_agent = RiskManagementAgent(RiskConfig(min_confidence=0.20), initial_equity=INITIAL_CASH)
+    risk_agent = RiskManagementAgent(risk_config or RiskConfig(min_confidence=0.20),
+                                     initial_equity=INITIAL_CASH)
     broker     = make_realistic_retail_exec(
         max_volume_participation=0.05, eta=0.15, asymmetry_ratio=1.25,
         per_share_fee=0.002, flat_min_fee=0.50,
@@ -215,14 +226,18 @@ def run_backtest_episode(
             sigs = pd.DataFrame({"signal": pd.Series(dtype=int),
                                  "confidence": pd.Series(dtype=float)})
 
-        if sigs is not None and not sigs.empty:
-            ms = MarketState(timestamp=ts, prices=prices, features=features)
-            try:
-                pending_orders = risk_agent.apply_risk(sigs, before, ms)
-            except Exception as e:
-                if verbose:
-                    print(f"  risk error at bar {bar_count}: {e}")
-                pending_orders = []
+        # Always run the risk layer — even with no signals it must evaluate
+        # stop-loss exits for open positions on every bar.
+        if sigs is None:
+            sigs = pd.DataFrame({"signal": pd.Series(dtype=int),
+                                 "confidence": pd.Series(dtype=float)})
+        ms = MarketState(timestamp=ts, prices=prices, features=features)
+        try:
+            pending_orders = risk_agent.apply_risk(sigs, before, ms)
+        except Exception as e:
+            if verbose:
+                print(f"  risk error at bar {bar_count}: {e}")
+            pending_orders = []
 
         bar_count += 1
 

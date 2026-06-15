@@ -2,16 +2,23 @@
 pandas>=2.0
 numpy>=1.26
 pyarrow>=14.0        # Parquet read/write support
+pyyaml>=6.0          # RiskConfig.from_yaml (config/risk_config.yaml)
 
 # Web dashboard
 flask>=3.0           # SSE backend (web/app.py)
-yfinance>=0.2        # real stock data download (NVDA etc.)
+yfinance>=0.2        # real stock data download (cached under data/yfinance*/)
 
 # Testing
 pytest>=7.0
 pytest-cov>=4.0
 
-# Optional — uncomment when needed
-# matplotlib>=3.7     # PerformanceAgent equity curve charts
-# scikit-learn>=1.3   # Phase 2: LearningAgent
-# optuna>=3.0         # Phase 2: ConfigAgent hyperparameter search
+# RL training extras — only needed for PPO/BC training (agents/sb3_agent.py,
+# agents/trading_env.py, scripts/bc_pipeline.py). Inference-only runs and
+# classic backtests work without them.
+# gymnasium>=0.29
+# stable-baselines3>=2.3
+# torch>=2.2
+
+# Optional
+# matplotlib>=3.7     # equity curve charts
+# alpaca-py>=0.20     # Stage 6: Alpaca paper-trading bridge

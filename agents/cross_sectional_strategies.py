@@ -130,6 +130,47 @@ class CrossSectionalMACDDivergence(BaseStrategy):
         })
 
 
+class CrossSectionalReturnMomentum(BaseStrategy):
+    """
+    Jegadeesh-Titman relative momentum on TRUE lookback returns.
+
+    Score = ret_60d − ret_5d: 3-month momentum, skipping the most recent week
+    to sidestep the short-term reversal effect (the daily-scale analog of the
+    classic 12-2 momentum construction). Long the top quintile, short the
+    bottom quintile, flat in between.
+
+    This replaces the SMA-gap proxy that CrossSectionalMomentumStrategy uses —
+    actual lookback returns are the textbook momentum input and need the
+    ret_5d / ret_60d columns added to IndicatorEngine (falls back to ret_20d
+    during the first 60 warmup bars of a window, then to flat if neither
+    column exists, so it degrades gracefully on old feature pipelines).
+    """
+
+    def __init__(self, long_pct: float = 0.20, short_pct: float = 0.20,
+                 min_symbols: int = 4) -> None:
+        self.long_pct    = long_pct
+        self.short_pct   = short_pct
+        self.min_symbols = min_symbols
+
+    def generate(self, _t, features_df, _portfolio_state=None):
+        f = features_df
+
+        if "ret_60d" in f.columns and f["ret_60d"].notna().sum() >= self.min_symbols:
+            skip  = f["ret_5d"].fillna(0.0) if "ret_5d" in f.columns else 0.0
+            score = f["ret_60d"] - skip
+        elif "ret_20d" in f.columns and f["ret_20d"].notna().sum() >= self.min_symbols:
+            score = f["ret_20d"]              # early-window fallback
+        else:
+            return _empty_for(f)
+
+        sig, conf = _rank_signal(score, self.long_pct, self.short_pct,
+                                 long_high=True)
+        return pd.DataFrame({
+            "signal":     sig.reindex(f.index, fill_value=0),
+            "confidence": conf.reindex(f.index, fill_value=0.0),
+        })
+
+
 class BreadthRegimeFilter(BaseStrategy):
     """
     Risk-on / risk-off regime filter.
