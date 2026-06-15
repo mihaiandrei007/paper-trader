@@ -26,6 +26,99 @@ if TYPE_CHECKING:
     from core.events import PortfolioState
 
 
+# ── Per-symbol TIME-history buffer ────────────────────────────────────────────
+#
+# Quant audit "C3" fix.
+#   features_df arrives as a SINGLE-BAR cross-section: index=symbol, one row per
+#   symbol, columns are that timestamp's features (see agents/market_data.py
+#   MarketDataAgent.next_step). Calling rolling()/shift()/quantile()/expanding()
+#   on such a per-bar frame walks the alphabetical SYMBOL axis, not TIME — which
+#   silently corrupts any "look back N bars" indicator.
+#
+#   The correct pattern (mirrors RegimeDetectorAgent._atr_history) is to keep a
+#   per-symbol buffer of past values, append the current bar once, then compute
+#   the rolling/lag statistic over that TIME history. This helper encapsulates
+#   that bookkeeping so each affected strategy stays small and readable.
+#
+#   All accessors return a Series aligned to the *current* bar's symbols, with
+#   NaN where a symbol still lacks enough history (warm-up). Callers translate a
+#   NaN window into a neutral/flat signal — never a fabricated value.
+
+class _SymbolHistory:
+    """
+    Bounded per-symbol TIME history for one or more named series.
+
+    Usage (once per generate() call, in time order):
+        self._hist.update({"close": close_series, "hist": hist_series})
+        lag   = self._hist.lag("close", n)           # value n bars ago, per symbol
+        lo    = self._hist.rolling_min("close", n)   # min over last n bars (incl. current)
+        q75   = self._hist.rolling_quantile("vol", n, 0.75)
+
+    Only the last `maxlen` observations are retained per symbol. Symbols absent
+    from a bar simply do not get a new observation that bar.
+    """
+
+    def __init__(self, maxlen: int) -> None:
+        self.maxlen = int(maxlen)
+        # field -> {symbol -> list[float]} (chronological; newest appended last)
+        self._store: dict[str, dict[str, list[float]]] = {}
+
+    def update(self, fields: dict[str, pd.Series]) -> None:
+        """Append the current bar's value for each named field, per symbol."""
+        for name, series in fields.items():
+            book = self._store.setdefault(name, {})
+            for sym, val in series.items():
+                buf = book.setdefault(sym, [])
+                buf.append(float(val))
+                if len(buf) > self.maxlen:
+                    del buf[0]                       # drop oldest, keep window bounded
+
+    def _book(self, name: str) -> dict[str, list[float]]:
+        return self._store.get(name, {})
+
+    def _apply(self, name: str, index: pd.Index, fn) -> pd.Series:
+        """Map fn(history_list) over each symbol in `index`; NaN if fn returns None."""
+        book = self._book(name)
+        out = {sym: (fn(book.get(sym, [])) if book.get(sym) else np.nan) for sym in index}
+        return pd.Series(out, index=index, dtype=float)
+
+    def lag(self, name: str, n: int, index: pd.Index) -> pd.Series:
+        """Value exactly n bars ago (per symbol); NaN until at least n+1 observations."""
+        def f(buf: list[float]):
+            return buf[-(n + 1)] if len(buf) >= n + 1 else None
+        return self._apply(name, index, f)
+
+    def rolling_min(self, name: str, n: int, index: pd.Index) -> pd.Series:
+        """Min over the last n bars incl. current; NaN until n observations exist."""
+        def f(buf: list[float]):
+            return float(np.min(buf[-n:])) if len(buf) >= n else None
+        return self._apply(name, index, f)
+
+    def rolling_max(self, name: str, n: int, index: pd.Index) -> pd.Series:
+        def f(buf: list[float]):
+            return float(np.max(buf[-n:])) if len(buf) >= n else None
+        return self._apply(name, index, f)
+
+    def rolling_mean(self, name: str, n: int, index: pd.Index, min_periods: int = 1) -> pd.Series:
+        def f(buf: list[float]):
+            return float(np.mean(buf[-n:])) if len(buf) >= min_periods else None
+        return self._apply(name, index, f)
+
+    def rolling_std(self, name: str, n: int, index: pd.Index, min_periods: int = 2) -> pd.Series:
+        # Sample std (ddof=1) to match pandas Series.rolling().std() default.
+        def f(buf: list[float]):
+            w = buf[-n:]
+            return float(np.std(w, ddof=1)) if len(w) >= max(min_periods, 2) else None
+        return self._apply(name, index, f)
+
+    def rolling_quantile(self, name: str, n: int, q: float, index: pd.Index,
+                         min_periods: int = 1) -> pd.Series:
+        def f(buf: list[float]):
+            w = buf[-n:]
+            return float(np.quantile(w, q)) if len(w) >= min_periods else None
+        return self._apply(name, index, f)
+
+
 # ── Strategy ABC ──────────────────────────────────────────────────────────────
 
 class BaseStrategy(ABC):
@@ -107,6 +200,8 @@ class MeanReversionStrategy(BaseStrategy):
     Confidence = |rsi - 50| / 50  (stronger signal further from neutral)
     """
 
+    ATR_WINDOW = 30   # bars of per-symbol ATR% TIME history for the crash filter
+
     def __init__(
         self,
         rsi_overbought: float = 70.0,
@@ -114,6 +209,8 @@ class MeanReversionStrategy(BaseStrategy):
     ) -> None:
         self.rsi_overbought = rsi_overbought
         self.rsi_oversold   = rsi_oversold
+        # C3 fix: per-symbol ATR% history so the crash filter looks back over TIME.
+        self._hist = _SymbolHistory(self.ATR_WINDOW)
 
     def generate(
         self,
@@ -129,9 +226,16 @@ class MeanReversionStrategy(BaseStrategy):
         # BELOW sma_long, making the triple near-impossible to satisfy (fires 0% of bars).
         # Fix: keep only RSI extreme + ATR crash filter. The ATR filter prevents buying
         # falling knives during genuine crash bars (ATR spike > 2× rolling mean).
+        #
+        # C3 axis fix: atr_pct is a per-bar cross-section (index=symbol); the old
+        # atr_pct.rolling(30) averaged ACROSS symbols, so the crash filter was inert.
+        # Maintain a per-symbol ATR% TIME history and compare the current bar to each
+        # symbol's own rolling mean. During warm-up (mean is NaN) we do NOT suppress
+        # (atr_normal defaults True) — same lenient behaviour the old fillna intended.
         atr_pct    = (f["atr"].fillna(0.0) / f["close"].replace(0, np.nan)).fillna(0.0)
-        atr_30mean = atr_pct.rolling(30, min_periods=8).mean().fillna(atr_pct)
-        atr_normal = atr_pct < 2.0 * atr_30mean   # suppress during crash spikes
+        self._hist.update({"atr_pct": atr_pct})
+        atr_30mean = self._hist.rolling_mean("atr_pct", self.ATR_WINDOW, f.index, min_periods=8)
+        atr_normal = ~(atr_pct >= 2.0 * atr_30mean)   # NaN mean → not suppressed (warm-up)
         long_cond  = (f["rsi"] < self.rsi_oversold)  & atr_normal
         short_cond = (f["rsi"] > self.rsi_overbought) & atr_normal
 
@@ -412,6 +516,8 @@ class BollingerSqueezeStrategy(BaseStrategy):
     proportionally to how strong the momentum is vs current volatility.
     """
 
+    VOL_WINDOW = 30   # bars of per-symbol volatility TIME history for the percentile
+
     def __init__(
         self,
         bb_mult:  float = 2.0,   # Bollinger Band sigma multiplier
@@ -421,6 +527,8 @@ class BollingerSqueezeStrategy(BaseStrategy):
         self.bb_mult  = bb_mult
         self.kc_mult  = kc_mult
         self.hist_min = hist_min
+        # C3 fix: per-symbol volatility history so the squeeze percentile is over TIME.
+        self._hist = _SymbolHistory(self.VOL_WINDOW)
 
     def generate(
         self,
@@ -443,8 +551,15 @@ class BollingerSqueezeStrategy(BaseStrategy):
         # Quant audit fix: vol<0.025 is an absolute threshold that permanently disables
         # BollSqz in HIGH_VOL (vol~0.04+) where it carries 0.20 weight — wasted.
         # Replace with 75th-percentile of recent vol (regime-relative squeeze detection).
-        vol_75pct = vol.rolling(30, min_periods=8).quantile(0.75).fillna(0.025)
-        squeeze   = (bb_half < kc_half) & (vol < vol_75pct)
+        #
+        # C3 axis fix: vol is a per-bar cross-section (index=symbol); the old
+        # vol.rolling(30).quantile took the 75th pct ACROSS symbols, not over each
+        # symbol's own recent volatility. Keep a per-symbol TIME history and take the
+        # percentile over it. During warm-up (NaN percentile) the squeeze gate is
+        # False, so we stay flat rather than fabricate a squeeze.
+        self._hist.update({"vol": vol})
+        vol_75pct = self._hist.rolling_quantile("vol", self.VOL_WINDOW, 0.75, f.index, min_periods=8)
+        squeeze   = (bb_half < kc_half) & (vol < vol_75pct)   # NaN pct → False (warm-up)
 
         # Momentum histogram direction
         hist = macd - macd_sig
@@ -572,6 +687,9 @@ class RSIDivergenceStrategy(BaseStrategy):
         self.atr_mult    = atr_mult
         self.price_tol   = price_tol
         self.rsi_gap     = rsi_gap
+        # C3 fix: per-symbol TIME history for close/rsi (lb-bar extremes) and ATR%
+        # (30-bar crash mean). Buffer must span the larger of the two windows.
+        self._hist = _SymbolHistory(max(lookback, 30))
 
     def generate(
         self,
@@ -585,16 +703,24 @@ class RSIDivergenceStrategy(BaseStrategy):
         rsi   = f["rsi"].fillna(50.0)
         atr   = f["atr"].fillna(0.0)
 
+        # C3 axis fix: close/rsi/atr_pct are per-bar cross-sections (index=symbol).
+        # The old close.rolling(lb).min() etc. computed an N-SYMBOL extreme, not each
+        # symbol's own lb-bar TIME low/high. Keep per-symbol histories and take the
+        # rolling min/max/mean over TIME. Symbols still warming up get NaN extremes,
+        # which make every divergence condition False → flat (no fabricated signal).
         lb = self.lookback
-        price_lb_low  = close.rolling(lb, min_periods=lb).min()
-        price_lb_high = close.rolling(lb, min_periods=lb).max()
-        rsi_lb_low    = rsi.rolling(lb, min_periods=lb).min()
-        rsi_lb_high   = rsi.rolling(lb, min_periods=lb).max()
+        atr_pct = (atr / close.fillna(1.0)).fillna(0.0)
+        self._hist.update({"close": close.fillna(0.0), "rsi": rsi, "atr_pct": atr_pct})
 
-        # ATR crash filter: don't fire when volatility is spiking
-        atr_pct    = (atr / close.fillna(1.0)).fillna(0.0)
-        atr_30mean = atr_pct.rolling(30, min_periods=10).mean().fillna(atr_pct)
-        atr_normal = atr_pct < self.atr_mult * atr_30mean
+        price_lb_low  = self._hist.rolling_min("close", lb, f.index)
+        price_lb_high = self._hist.rolling_max("close", lb, f.index)
+        rsi_lb_low    = self._hist.rolling_min("rsi",   lb, f.index)
+        rsi_lb_high   = self._hist.rolling_max("rsi",   lb, f.index)
+
+        # ATR crash filter: don't fire when volatility is spiking vs its own 30-bar mean.
+        # Warm-up (NaN mean) → do not suppress, matching the old fillna(atr_pct) intent.
+        atr_30mean = self._hist.rolling_mean("atr_pct", 30, f.index, min_periods=10)
+        atr_normal = ~(atr_pct >= self.atr_mult * atr_30mean)
 
         # Bullish hidden divergence: price at lb-low, RSI above its lb-low
         at_price_low = close <= price_lb_low * (1.0 + self.price_tol)
@@ -607,8 +733,8 @@ class RSIDivergenceStrategy(BaseStrategy):
         bear_div = at_price_high & rsi_weaker & (rsi > (100 - self.rsi_extreme)) & atr_normal
 
         signal = pd.Series(0, index=f.index, dtype=int)
-        signal[bull_div] =  1
-        signal[bear_div] = -1
+        signal[bull_div.fillna(False)] =  1
+        signal[bear_div.fillna(False)] = -1
 
         rsi_div_magnitude = (rsi - rsi_lb_low).where(bull_div, (rsi_lb_high - rsi).where(bear_div, 0.0))
         confidence = (rsi_div_magnitude / 20.0).clip(upper=1.0).fillna(0.0)
@@ -647,6 +773,8 @@ class VolatilityRegimeStrategy(BaseStrategy):
         self.rsi_hi_vol_short  = rsi_hi_vol_short
         self.rsi_lo_vol_long   = rsi_lo_vol_long
         self.rsi_lo_vol_short  = rsi_lo_vol_short
+        # C3 fix: per-symbol ATR% history so the vol z-score baseline is over TIME.
+        self._hist = _SymbolHistory(vol_window)
 
     def generate(
         self,
@@ -660,9 +788,15 @@ class VolatilityRegimeStrategy(BaseStrategy):
         rsi   = f["rsi"].fillna(50.0)
         atr   = f["atr"].fillna(0.0)
 
+        # C3 axis fix: atr_pct is a per-bar cross-section (index=symbol). The old
+        # atr_pct.rolling(window).mean()/std() computed the z-score baseline ACROSS
+        # symbols, not from each symbol's own volatility history over TIME. Keep a
+        # per-symbol ATR% history and z-score against it. During warm-up the mean/std
+        # are NaN → vol_z falls back to 0 (neutral) so no regime fires and we stay flat.
         atr_pct  = (atr / close).fillna(0.0)
-        atr_mean = atr_pct.rolling(self.vol_window, min_periods=10).mean().fillna(atr_pct)
-        atr_std  = atr_pct.rolling(self.vol_window, min_periods=10).std().fillna(1e-6)
+        self._hist.update({"atr_pct": atr_pct})
+        atr_mean = self._hist.rolling_mean("atr_pct", self.vol_window, f.index, min_periods=10)
+        atr_std  = self._hist.rolling_std("atr_pct", self.vol_window, f.index, min_periods=10)
         vol_z    = ((atr_pct - atr_mean) / atr_std.replace(0, 1e-6)).fillna(0.0)
 
         in_crash    = vol_z > self.crash_vol_z
@@ -713,6 +847,9 @@ class PriceMACDDivergenceStrategy(BaseStrategy):
         self.hist_gap       = hist_gap
         self.price_move     = price_move
         self.atr_proximity  = atr_proximity
+        # C3 fix: per-symbol TIME history for close and MACD histogram. Need the value
+        # lb bars ago, so retain lb+1 observations per symbol.
+        self._hist = _SymbolHistory(lookback + 1)
 
     def generate(
         self,
@@ -726,9 +863,16 @@ class PriceMACDDivergenceStrategy(BaseStrategy):
         atr      = f["atr"].fillna(0.0)
         hist     = f["macd"].fillna(0.0) - f["macd_signal"].fillna(0.0)
 
+        # C3 axis fix: close/hist are per-bar cross-sections (index=symbol). The old
+        # close.shift(lb) / hist.shift(lb) shifted along the SYMBOL axis, so the "lag"
+        # for one symbol was a DIFFERENT symbol's CURRENT value (an alphabetical leak),
+        # not the symbol's own value lb bars ago. Keep per-symbol TIME histories and
+        # read the genuine lb-bar lag + lb-bar extremes from them. Until a symbol has
+        # lb+1 observations the lag is NaN → every divergence condition is False → flat.
         lb         = self.lookback
-        close_lag  = close.shift(lb)
-        hist_lag   = hist.shift(lb)
+        self._hist.update({"close": close.fillna(0.0), "hist": hist})
+        close_lag  = self._hist.lag("close", lb, f.index)
+        hist_lag   = self._hist.lag("hist",  lb, f.index)
 
         price_up   = close > close_lag * (1 + self.price_move)
         price_down = close < close_lag * (1 - self.price_move)
@@ -739,9 +883,9 @@ class PriceMACDDivergenceStrategy(BaseStrategy):
         bear_div = price_up   & hist_down_vs_lag
         bull_div = price_down & hist_up_vs_lag
 
-        # Proximity filter: only fire near N-bar extreme to avoid mid-range signals
-        price_lb_high = close.rolling(lb, min_periods=lb).max()
-        price_lb_low  = close.rolling(lb, min_periods=lb).min()
+        # Proximity filter: only fire near the symbol's own lb-bar TIME extreme.
+        price_lb_high = self._hist.rolling_max("close", lb, f.index)
+        price_lb_low  = self._hist.rolling_min("close", lb, f.index)
         near_high = close >= price_lb_high - self.atr_proximity * atr
         near_low  = close <= price_lb_low  + self.atr_proximity * atr
 
@@ -749,8 +893,8 @@ class PriceMACDDivergenceStrategy(BaseStrategy):
         bull_div = bull_div & near_low
 
         signal = pd.Series(0, index=f.index, dtype=int)
-        signal[bull_div] =  1
-        signal[bear_div] = -1
+        signal[bull_div.fillna(False)] =  1
+        signal[bear_div.fillna(False)] = -1
 
         hist_change = (hist - hist_lag).abs()
         atr_pct     = (atr / close.fillna(1.0)).clip(lower=1e-6)
