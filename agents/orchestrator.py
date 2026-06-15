@@ -107,6 +107,8 @@ class OrchestratorAgent:
         self._logger:    Optional[LoggingAgent]           = None
         self._stop:      bool                             = False
         self._bar_count: int                              = 0
+        # Orders sized on bar T execute on bar T+1 (no same-bar lookahead).
+        self._pending_orders: list                        = []
 
     # ── Public interface ──────────────────────────────────────────────────────
 
@@ -206,6 +208,7 @@ class OrchestratorAgent:
         )
         self._logger    = LoggingAgent(log_dir=config.log_dir)
         self._bar_count = 0
+        self._pending_orders = []   # reset the one-bar execution-delay buffer
 
     def _finish(self, config: RunConfig) -> MetricsReport:
         """Save logs, compute and (optionally) print the metrics report."""
@@ -224,28 +227,32 @@ class OrchestratorAgent:
         This method is called by both run_backtest and run_live_paper —
         the loop condition is the ONLY difference between the two modes.
         """
-        # 1. Advance market data
+        # 1. Advance market data to THIS bar.
         ts, prices_df, features_df = self._mda.next_step()
 
-        # 2. Current portfolio state (risk agent and signal agent need it)
-        state = self._portfolio.get_state()
-
-        # 3. Generate signals for every symbol
-        signals_df = self._signals.generate_signals(ts, features_df, state)
-
-        # 4. Risk layer: filter and size → list of OrderEvents
-        mstate = MarketState(timestamp=ts, prices=prices_df, features=features_df)
-        orders = self._risk.apply_risk(signals_df, state, mstate)
-
-        # 5. Simulate execution → list of FillEvents
-        fills = self._exec.simulate_execution(orders, prices_df)
-
-        # 6. Update portfolio
+        # 2. Execute orders pending from the PREVIOUS bar at THIS bar's open
+        #    (no same-bar lookahead). Mirrors scripts/backtest_compare.py.
+        fills = (self._exec.simulate_execution(self._pending_orders, prices_df)
+                 if self._pending_orders else [])
         for fill in fills:
             self._portfolio.on_fill(fill)
+
+        # 3. Mark the portfolio to THIS bar.
         self._portfolio.on_market(ts, prices_df)
 
-        # 7. Log everything
+        # 4. Current portfolio state, reflecting this bar's fills and marks.
+        state = self._portfolio.get_state()
+
+        # 5. Generate signals from THIS bar's features.
+        signals_df = self._signals.generate_signals(ts, features_df, state)
+
+        # 6. Risk layer: filter and size -> orders to execute on the NEXT bar.
+        mstate = MarketState(timestamp=ts, prices=prices_df, features=features_df)
+        orders = self._risk.apply_risk(signals_df, state, mstate)
+        self._pending_orders = orders
+
+        # 7. Log this bar: `fills` settled the previous bar's orders; `orders`
+        #    are the fresh intents queued for the next bar.
         self._logger.log_step(ts, prices_df, signals_df, orders, fills,
                                self._portfolio.get_state())
 
