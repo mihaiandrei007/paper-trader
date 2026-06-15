@@ -1044,9 +1044,43 @@ class TeacherAgent:
         flash_crash_bars_left: int = 0                  # suppress shorts during fast recovery
         prev_regime:           str = "SIDEWAYS"         # regime from previous bar for flash-crash check
         _abs_vol_hist: deque = deque(maxlen=5)  # rolling 5-bar realized vol; deque auto-evicts oldest
+        # C2 lookahead fix: orders sized on bar T execute at bar T+1's OPEN. We carry
+        # a `pending_orders` buffer plus a `pending_txn` (the half-built replay
+        # transition, including this-bar reward shaping inputs) across bars, mirroring
+        # scripts/backtest_compare.py and the fixed agents/orchestrator.py. `before`
+        # below now holds the post-settlement state AT the current bar (the previous
+        # bar's fills already applied), so strategy signals and trailing-stop exits
+        # act on the portfolio as it genuinely stands — no same-bar fill.
+        pending_orders: list = []
+        pending_txn: dict | None = None
         while mda.has_next() and not self._stop_flag.is_set():
             ts, prices, features = mda.next_step()
-            before = portfolio.get_state()
+
+            # ── Settle PREVIOUS bar's orders at THIS bar's open (no lookahead) ──
+            fills = broker.simulate_execution(pending_orders, prices) if pending_orders else []
+            for fill in fills:
+                portfolio.on_fill(fill)
+            pending_orders = []
+            portfolio.on_market(ts, prices)
+            before = portfolio.get_state()   # post-fill, post-mark state at this bar
+            fills_count += len(fills)
+
+            # ── Finalise the transition queued on the PREVIOUS bar ─────────────
+            # Its action has now actually executed; reward spans prev_before → this
+            # bar's settled state (the realised one-bar P&L), lookahead-free. Reward
+            # shaping inputs (theory_boost, entropy_bonus) were captured at signal time.
+            if pending_txn is not None:
+                enc_ns = self._learner.encode_state_norm(features, before, self._symbols)
+                reward = (
+                    LearningAgent.compute_reward(
+                        pending_txn["before"], before, length_scale=length_scale
+                    ) * self._pressure * pending_txn["theory_boost"]
+                    + pending_txn["entropy_bonus"]
+                )
+                self._learner.record_step(
+                    pending_txn["enc_s"], pending_txn["enc_a"], reward, enc_ns,
+                    params=pending_txn["params"],
+                )
 
             # ── Single-bar realized vol + flash-crash detection ───────────────
             rolling_abs_vol: float = 0.0
@@ -1342,16 +1376,9 @@ class TeacherAgent:
                 sigs["confidence"] = conf_arr
 
             ms     = MarketState(timestamp=ts, prices=prices, features=features)
-            orders = risk_agent.apply_risk(sigs, before, ms)
-            fills  = broker.simulate_execution(orders, prices)
-            for fill in fills:
-                portfolio.on_fill(fill)
-            portfolio.on_market(ts, prices)
-            after  = portfolio.get_state()
-
-            enc_s  = self._learner.encode_state_norm(features, before, self._symbols)
-            enc_ns = self._learner.encode_state_norm(features, after,  self._symbols)
-            enc_a  = LearningAgent.encode_action(sigs, self._symbols)
+            # Orders sized on THIS bar execute on the NEXT bar (settled at the top of
+            # the next iteration) — no same-bar lookahead.
+            pending_orders = risk_agent.apply_risk(sigs, before, ms)
 
             # Research agent: update theory history and get priority boost.
             # generate_signals is now throttled internally to every 10 bars.
@@ -1363,29 +1390,32 @@ class TeacherAgent:
             # blended_sig ∈ [-1, 1] per symbol; low |mean| = high spread = small bonus.
             entropy_bonus = 0.002 * float(1.0 - blended_sig.abs().mean())
 
-            # length_scale normalises idle penalty across episode lengths (H3).
-            # Boost from theories + entropy keeps learning signal sharp even on quiet bars.
-            reward = (
-                LearningAgent.compute_reward(before, after, length_scale=length_scale)
-                * self._pressure * theory_boost
-                + entropy_bonus
-            )
-
-            self._learner.record_step(enc_s, enc_a, reward, enc_ns, params={
-                "source":            "teacher",
-                "scenario":          scenario.type.value,
-                "episode":           episode_num,
-                "sma_short":         settings.sma_short,
-                "sma_long":          settings.sma_long,
-                "rsi_overbought":    settings.rsi_overbought,
-                "rsi_oversold":      settings.rsi_oversold,
-                "max_gap_pct":       settings.max_gap_pct,
-                "trailing_stop_pct": trailing_stop_pct,
-                "max_hold_bars":     max_hold_bars,
-                "regime_sensitivity": regime_sensitivity,
-            })
-            fills_count += len(fills)
+            # Stash the half-built transition; it is finalised at the top of the next
+            # iteration once these orders have actually filled. enc_s / enc_a / the
+            # reward-shaping inputs and params all belong to THIS bar's action.
+            pending_txn = {
+                "enc_s": self._learner.encode_state_norm(features, before, self._symbols),
+                "enc_a": LearningAgent.encode_action(sigs, self._symbols),
+                "before": before,
+                "theory_boost": theory_boost,
+                "entropy_bonus": entropy_bonus,
+                "params": {
+                    "source":            "teacher",
+                    "scenario":          scenario.type.value,
+                    "episode":           episode_num,
+                    "sma_short":         settings.sma_short,
+                    "sma_long":          settings.sma_long,
+                    "rsi_overbought":    settings.rsi_overbought,
+                    "rsi_oversold":      settings.rsi_oversold,
+                    "max_gap_pct":       settings.max_gap_pct,
+                    "trailing_stop_pct": trailing_stop_pct,
+                    "max_hold_bars":     max_hold_bars,
+                    "regime_sensitivity": regime_sensitivity,
+                },
+            }
             bar_idx += 1
+        # Final bar's pending orders / transition intentionally dropped (no next bar
+        # to execute against) — matches scripts/backtest_compare.py.
 
         # Auto-fit feature scaler once we have 1000+ calibration transitions.
         # Flushes unscaled transitions from buffer so old/new states don't mix.
@@ -1590,33 +1620,65 @@ class TeacherAgent:
         portfolio  = PortfolioAgent(self.INITIAL_CASH)
 
         fills_count = 0
+        # C2 lookahead fix: orders sized on bar T execute on bar T+1's OPEN.
+        # We carry a `pending_orders` buffer AND a `pending_txn` (the half-built
+        # replay transition) across bars, mirroring scripts/backtest_compare.py and
+        # the fixed agents/orchestrator.py. Each bar first SETTLES the previous
+        # bar's orders against this bar's prices, marks, and only THEN finalises the
+        # previous transition's reward/next_state — so no fill is ever applied to the
+        # same bar that produced its signal.
+        pending_orders: list = []
+        pending_txn: dict | None = None   # {enc_s, enc_a, before}
         while mda.has_next() and not self._stop_flag.is_set():
             ts, prices, features = mda.next_step()
-            before = portfolio.get_state()
-            sigs   = (self._sb3_policy.generate_signals(ts, features, before)
-                      if self._sb3_policy is not None
-                      else sig_agent.generate_signals(ts, features, before))
-            sigs   = sigs.copy()  # CoW safety
-            ms     = MarketState(timestamp=ts, prices=prices, features=features)
-            orders = risk_agent.apply_risk(sigs, before, ms)
-            fills  = broker.simulate_execution(orders, prices)
+
+            # 1. Settle the PREVIOUS bar's orders at THIS bar's open (no lookahead).
+            fills = broker.simulate_execution(pending_orders, prices) if pending_orders else []
             for fill in fills:
                 portfolio.on_fill(fill)
-            portfolio.on_market(ts, prices)
-            after  = portfolio.get_state()
+            pending_orders = []
 
+            # 2. Mark the portfolio to THIS bar's prices.
+            portfolio.on_market(ts, prices)
+            state = portfolio.get_state()   # post-fill, post-mark — the bar-T observation
+            fills_count += len(fills)
+
+            # 3. Finalise the transition queued on the PREVIOUS bar now that its
+            #    action has actually executed. Reward spans before(T-1) → state(T):
+            #    the realised one-bar P&L of that action, lookahead-free.
+            if pending_txn is not None:
+                enc_ns = self._learner.encode_state_norm(features, state, self._symbols)
+                reward = LearningAgent.compute_reward(
+                    pending_txn["before"], state, length_scale=real_length_scale
+                ) * self._pressure
+                self._learner.record_step(
+                    pending_txn["enc_s"], pending_txn["enc_a"], reward, enc_ns,
+                    params={
+                        "source":   "real_data",
+                        "tickers":  ",".join(real_symbols[:4]),   # first 4 for logging
+                        "episode":  episode_num,
+                    },
+                )
+
+            # 4. Generate signals from THIS bar's features → orders for NEXT bar.
+            sigs   = (self._sb3_policy.generate_signals(ts, features, state)
+                      if self._sb3_policy is not None
+                      else sig_agent.generate_signals(ts, features, state))
+            sigs   = sigs.copy()  # CoW safety
+            ms     = MarketState(timestamp=ts, prices=prices, features=features)
+            pending_orders = risk_agent.apply_risk(sigs, state, ms)
+
+            # 5. Stash the half-built transition; finalised next bar after its fill.
             # Always encode with self._symbols so state vector size is consistent.
             # Symbols missing from real data are zero-padded by encode_state.
-            enc_s  = self._learner.encode_state_norm(features, before, self._symbols)
-            enc_ns = self._learner.encode_state_norm(features, after,  self._symbols)
-            enc_a  = LearningAgent.encode_action(sigs, self._symbols)
-            reward = LearningAgent.compute_reward(before, after, length_scale=real_length_scale) * self._pressure
-            self._learner.record_step(enc_s, enc_a, reward, enc_ns, params={
-                "source":   "real_data",
-                "tickers":  ",".join(real_symbols[:4]),   # first 4 for logging
-                "episode":  episode_num,
-            })
-            fills_count += len(fills)
+            pending_txn = {
+                "enc_s": self._learner.encode_state_norm(features, state, self._symbols),
+                "enc_a": LearningAgent.encode_action(sigs, self._symbols),
+                "before": state,
+            }
+        # Final bar's pending_orders are intentionally dropped — there is no next bar
+        # to execute them against (matches backtest_compare.py). The last pending_txn
+        # is likewise dropped: its action never filled, so it has no realised reward.
 
         if self._stop_flag.is_set():
             return
@@ -1751,31 +1813,54 @@ class TeacherAgent:
         portfolio  = PortfolioAgent(self.INITIAL_CASH)
 
         fills_count = 0
+        # C2 lookahead fix (see _run_real_episode for the full rationale): settle the
+        # previous bar's orders at THIS bar's open before finalising its transition.
+        pending_orders: list = []
+        pending_txn: dict | None = None   # {enc_s, enc_a, before}
         while mda.has_next() and not self._stop_flag.is_set():
             ts, prices, features = mda.next_step()
-            before = portfolio.get_state()
-            sigs   = (self._sb3_policy.generate_signals(ts, features, before)
-                      if self._sb3_policy is not None
-                      else sig_agent.generate_signals(ts, features, before))
-            sigs   = sigs.copy()  # CoW safety
-            ms     = MarketState(timestamp=ts, prices=prices, features=features)
-            orders = risk_agent.apply_risk(sigs, before, ms)
-            fills  = broker.simulate_execution(orders, prices)
+
+            # 1. Settle PREVIOUS bar's orders at THIS bar's open (no lookahead).
+            fills = broker.simulate_execution(pending_orders, prices) if pending_orders else []
             for fill in fills:
                 portfolio.on_fill(fill)
-            portfolio.on_market(ts, prices)
-            after  = portfolio.get_state()
+            pending_orders = []
 
-            enc_s  = self._learner.encode_state_norm(features, before, self._symbols)
-            enc_ns = self._learner.encode_state_norm(features, after,  self._symbols)
-            enc_a  = LearningAgent.encode_action(sigs, self._symbols)
-            reward = LearningAgent.compute_reward(before, after, length_scale=hourly_length_scale) * self._pressure
-            self._learner.record_step(enc_s, enc_a, reward, enc_ns, params={
-                "source":   "real_data_1h",
-                "tickers":  ",".join(real_symbols[:4]),
-                "episode":  episode_num,
-            })
+            # 2. Mark to this bar.
+            portfolio.on_market(ts, prices)
+            state = portfolio.get_state()
             fills_count += len(fills)
+
+            # 3. Finalise the queued transition now its action has executed.
+            if pending_txn is not None:
+                enc_ns = self._learner.encode_state_norm(features, state, self._symbols)
+                reward = LearningAgent.compute_reward(
+                    pending_txn["before"], state, length_scale=hourly_length_scale
+                ) * self._pressure
+                self._learner.record_step(
+                    pending_txn["enc_s"], pending_txn["enc_a"], reward, enc_ns,
+                    params={
+                        "source":   "real_data_1h",
+                        "tickers":  ",".join(real_symbols[:4]),
+                        "episode":  episode_num,
+                    },
+                )
+
+            # 4. New signals from this bar → orders for next bar.
+            sigs   = (self._sb3_policy.generate_signals(ts, features, state)
+                      if self._sb3_policy is not None
+                      else sig_agent.generate_signals(ts, features, state))
+            sigs   = sigs.copy()  # CoW safety
+            ms     = MarketState(timestamp=ts, prices=prices, features=features)
+            pending_orders = risk_agent.apply_risk(sigs, state, ms)
+
+            # 5. Stash half-built transition for finalisation next bar.
+            pending_txn = {
+                "enc_s": self._learner.encode_state_norm(features, state, self._symbols),
+                "enc_a": LearningAgent.encode_action(sigs, self._symbols),
+                "before": state,
+            }
+        # Final bar's pending orders / transition intentionally dropped (no next bar).
 
         if self._stop_flag.is_set():
             return
@@ -1900,12 +1985,46 @@ class TeacherAgent:
                                     PercentageFeeModel(settings.commission_pct * 10_000))
         portfolio  = PortfolioAgent(self.INITIAL_CASH)
 
+        # C2 lookahead fix: even the omniscient teacher must EXECUTE with the same
+        # one-bar delay as the real loops. The oracle deliberately peeks at FUTURE
+        # closes to *choose* signals (that is what makes these demos), but the *fill*
+        # must still land at the NEXT bar's open — otherwise demo transitions would
+        # carry an unachievable same-bar execution edge on top of the (already
+        # quarantined, source='demo') lookahead in the signal. Mirrors the real
+        # loops / scripts/backtest_compare.py.
+        pending_orders: list = []
+        pending_txn: dict | None = None   # {enc_s, enc_a, before}
         while mda.has_next() and not self._stop_flag.is_set():
             ts, prices, features = mda.next_step()
-            before = portfolio.get_state()
 
+            # 1. Settle PREVIOUS bar's orders at THIS bar's open (no lookahead fill).
+            fills = broker.simulate_execution(pending_orders, prices) if pending_orders else []
+            for fill in fills:
+                portfolio.on_fill(fill)
+            pending_orders = []
+
+            # 2. Mark to this bar.
+            portfolio.on_market(ts, prices)
+            state = portfolio.get_state()
+
+            # 3. Finalise the queued demo transition now its action has executed.
+            if pending_txn is not None:
+                enc_ns = self._learner.encode_state_norm(features, state, self._symbols)
+                # Higher pressure multiplier — these are premium examples
+                reward = LearningAgent.compute_reward(
+                    pending_txn["before"], state, length_scale=demo_length_scale
+                ) * self._pressure
+                self._learner.record_step(
+                    pending_txn["enc_s"], pending_txn["enc_a"], reward, enc_ns,
+                    params={
+                        "source":   "demo",   # oracle/omniscient — keep quarantined
+                        "scenario": scenario.type.value,
+                    },
+                )
+
+            # 4. Generate this bar's (omniscient) signal → orders for NEXT bar.
             # Oracle: perfect lookahead signals (60% weight)
-            oracle_sigs = oracle.generate_signals(ts, features, before)
+            oracle_sigs = oracle.generate_signals(ts, features, state)
 
             # Research: theory-grounded signals (40% weight)
             research_sigs = self._research.generate_signals(features, scenario.type.value)
@@ -1930,22 +2049,15 @@ class TeacherAgent:
             }, index=final_sig.index)
 
             ms     = MarketState(timestamp=ts, prices=prices, features=features)
-            orders = risk_agent.apply_risk(sigs, before, ms)
-            fills  = broker.simulate_execution(orders, prices)
-            for fill in fills:
-                portfolio.on_fill(fill)
-            portfolio.on_market(ts, prices)
-            after  = portfolio.get_state()
+            pending_orders = risk_agent.apply_risk(sigs, state, ms)
 
-            enc_s  = self._learner.encode_state_norm(features, before, self._symbols)
-            enc_ns = self._learner.encode_state_norm(features, after,  self._symbols)
-            enc_a  = LearningAgent.encode_action(sigs, self._symbols)
-            # Use a higher pressure multiplier — these are premium examples
-            reward = LearningAgent.compute_reward(before, after, length_scale=demo_length_scale) * self._pressure
-            self._learner.record_step(enc_s, enc_a, reward, enc_ns, params={
-                "source":   "demo",
-                "scenario": scenario.type.value,
-            })
+            # 5. Stash half-built transition for finalisation next bar.
+            pending_txn = {
+                "enc_s": self._learner.encode_state_norm(features, state, self._symbols),
+                "enc_a": LearningAgent.encode_action(sigs, self._symbols),
+                "before": state,
+            }
+        # Final bar's pending orders / transition intentionally dropped (no next bar).
 
     def _teach_scenario_blocking(self, scene_type: ScenarioType, n_demos: int = 100) -> None:
         """
