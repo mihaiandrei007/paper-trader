@@ -258,6 +258,87 @@ class _ScenarioBackend(_DataBackend):
         return self._symbols
 
 
+# ── Chronological train/test split (C4 fix) ────────────────────────────────────
+#
+# Audit C4: backtest_compare evaluated PPO/GA on windows drawn from the FULL CSV
+# history — the SAME history training samples from — so the reported "held-out"
+# Sharpe was actually in-sample. We carve each symbol's common date range into a
+# TRAIN region (earlier portion) and a TEST region (most-recent OOS_TEST_FRACTION).
+# Training samples ONLY the train region; backtest_compare samples ONLY the test
+# region. The cut is purely positional on the chronologically-sorted common index,
+# so it is fully deterministic given the data (no RNG involved in the boundary) and
+# train/test windows can never overlap in time.
+
+# Default fraction of each symbol's history (most recent bars) reserved as the
+# out-of-sample TEST region. The earlier 1 - OOS_TEST_FRACTION is the TRAIN region.
+OOS_TEST_FRACTION: float = 0.30
+
+
+def _chronological_split_index(
+    common_idx: "pd.DatetimeIndex",
+    n_bars: int,
+    region: str = "all",
+    test_fraction: float = OOS_TEST_FRACTION,
+) -> "pd.DatetimeIndex":
+    """Return the sub-index of `common_idx` a window may be sampled from.
+
+    `common_idx` MUST be sorted ascending (callers build it via intersection of
+    already-sorted per-symbol indices). The split is the single positional cut
+    `boundary = floor(len * (1 - test_fraction))`:
+
+        region="train" → common_idx[:boundary]   (oldest bars)
+        region="test"  → common_idx[boundary:]   (most-recent bars, OOS)
+        region="all"   → common_idx               (legacy, no split)
+
+    Deterministic: the boundary depends only on `len(common_idx)` and
+    `test_fraction`, never on any seed. TRAIN and TEST are therefore disjoint and
+    chronologically ordered (every train timestamp precedes every test timestamp).
+
+    If the chosen region is shorter than `n_bars + 1` (not enough bars to host a
+    window) we fall back to the full index so a degenerate/too-short history still
+    yields an episode rather than raising — callers keep their own short-history
+    fallbacks downstream.
+    """
+    if region == "all":
+        return common_idx
+    n = len(common_idx)
+    boundary = int(np.floor(n * (1.0 - test_fraction)))
+    # Guard the boundary into [1, n-1] so neither region is empty for any non-trivial
+    # history; for very short indices we just return the whole thing (handled below).
+    boundary = max(1, min(boundary, n - 1))
+    if region == "train":
+        sub = common_idx[:boundary]
+    elif region == "test":
+        sub = common_idx[boundary:]
+    else:
+        raise ValueError(f"region must be 'train', 'test', or 'all'; got {region!r}")
+    # Need room for at least one full window; otherwise fall back to full history.
+    if len(sub) < n_bars + 1:
+        return common_idx
+    return sub
+
+
+def _make_real_backend(backend_cls, symbols: list[str], n_bars: int, seed: int,
+                       region: str):
+    """Construct a real-data backend, opting into the chronological `region` when the
+    constructor supports it (C4 train/test split).
+
+    The teacher's training loops call this with region="train" so RL data is drawn
+    only from the TRAIN region. It must, however, stay compatible with the
+    `lambda requested, n_bars, seed: ...` monkeypatch in
+    tests/test_teacher_buffer_lookahead.py — a 3-arg callable that CANNOT accept a
+    `region` keyword. So we try the keyword form first and transparently fall back to
+    the legacy 3-positional construction (which behaves as region="all") if the
+    target callable rejects it. Real `_RealDataBackend`/`_HourlyRealDataBackend`
+    accept the keyword; the test stub does not — both paths work unchanged.
+    """
+    try:
+        return backend_cls(symbols, n_bars, seed, region=region)
+    except TypeError:
+        # Monkeypatched/legacy 3-arg constructor — no split; behaves as "all".
+        return backend_cls(symbols, n_bars, seed)
+
+
 # ── Real data backend ─────────────────────────────────────────────────────────
 
 class _RealDataBackend(_DataBackend):
@@ -278,10 +359,18 @@ class _RealDataBackend(_DataBackend):
     # map synthetic names that differ from CSV filenames
     _ALIASES: dict[str, str] = {"GOOG": "GOOGL"}
 
-    def __init__(self, requested_symbols: list[str], n_bars: int, seed: int) -> None:
+    def __init__(self, requested_symbols: list[str], n_bars: int, seed: int,
+                 *, region: str = "all", test_fraction: float = OOS_TEST_FRACTION) -> None:
+        # NOTE: `region`/`test_fraction` are KEYWORD-ONLY with defaults so the
+        # canonical 3-positional construction (used by the teacher loops AND by the
+        # `lambda requested, n_bars, seed: ...` monkeypatch in
+        # tests/test_teacher_buffer_lookahead.py) keeps working unchanged. Callers
+        # that want OOS isolation pass region="test"/"train" by keyword.
         self._requested  = requested_symbols
         self._n_bars     = n_bars
         self._seed       = seed
+        self._region     = region          # "all" | "train" | "test"
+        self._test_frac  = test_fraction
         self._loaded     = False
         self._ohlcv_wide: dict[str, pd.DataFrame] = {}
         self._real_syms:  list[str] = []
@@ -344,18 +433,28 @@ class _RealDataBackend(_DataBackend):
         if not sym_data:
             raise RuntimeError("No real data CSVs found in data/yfinance/")
 
-        # Step 3: find common tradeable date range
+        # Step 3: find common tradeable date range (intersection of sorted indices)
         common_idx: Optional[pd.DatetimeIndex] = None
         for df in sym_data.values():
             common_idx = df.index if common_idx is None else common_idx.intersection(df.index)
 
-        # Step 4: pick a random window of n_bars within the common range
+        # Step 3b: restrict to the requested chronological region (C4 fix). With
+        # region="all" this is a no-op; region="train"/"test" carves the disjoint
+        # earlier/most-recent partition so eval windows never overlap train windows.
+        if common_idx is not None:
+            common_idx = _chronological_split_index(
+                common_idx, self._n_bars, self._region, self._test_frac
+            )
+
+        # Step 4: pick a random window of n_bars within the (region-restricted) range
         if common_idx is not None and len(common_idx) >= self._n_bars + 5:
             n_windows  = len(common_idx) - self._n_bars
             start_pos  = int(rng.integers(0, n_windows))
             window_idx = common_idx[start_pos : start_pos + self._n_bars]
         else:
-            # Fallback: use anchor symbol's range (no guaranteed overlap)
+            # Fallback: use anchor symbol's range (no guaranteed overlap). This path
+            # only triggers when even the full common index is too short to host a
+            # window, so the region split has already degraded to the full history.
             anchor_df  = next(iter(sym_data.values()))
             n_windows  = max(1, len(anchor_df) - self._n_bars)
             start_pos  = int(rng.integers(0, n_windows))
@@ -389,10 +488,15 @@ class _HourlyRealDataBackend(_DataBackend):
     _CSV_CACHE: dict[str, Optional[pd.DataFrame]] = {}
     _CACHE_LOCK = threading.Lock()
 
-    def __init__(self, requested_symbols: list[str], n_bars: int, seed: int) -> None:
+    def __init__(self, requested_symbols: list[str], n_bars: int, seed: int,
+                 *, region: str = "all", test_fraction: float = OOS_TEST_FRACTION) -> None:
+        # region/test_fraction keyword-only (see _RealDataBackend for the rationale):
+        # keeps the 3-positional construction backward-compatible.
         self._requested  = requested_symbols
         self._n_bars     = n_bars
         self._seed       = seed
+        self._region     = region
+        self._test_frac  = test_fraction
         self._loaded     = False
         self._ohlcv_wide: dict[str, pd.DataFrame] = {}
         self._real_syms:  list[str] = []
@@ -459,6 +563,12 @@ class _HourlyRealDataBackend(_DataBackend):
         common_idx: Optional[pd.DatetimeIndex] = None
         for df in sym_data.values():
             common_idx = df.index if common_idx is None else common_idx.intersection(df.index)
+
+        # Restrict to the requested chronological region (C4 fix); no-op for "all".
+        if common_idx is not None:
+            common_idx = _chronological_split_index(
+                common_idx, self._n_bars, self._region, self._test_frac
+            )
 
         if common_idx is not None and len(common_idx) >= self._n_bars + 5:
             n_windows  = len(common_idx) - self._n_bars
@@ -1574,7 +1684,12 @@ class TeacherAgent:
             max_gap_pct    = float(cfg.get("max_gap_pct",    0.02)),
         )
 
-        backend = _RealDataBackend(self._symbols, self._n_bars, seed)
+        # C4: training data must come ONLY from the TRAIN region so the
+        # backtest_compare TEST region stays genuinely out-of-sample. region="train"
+        # restricts the random window to the earlier 1 - OOS_TEST_FRACTION of history.
+        # _make_real_backend keeps the 3-arg monkeypatch in the lookahead test working.
+        backend = _make_real_backend(_RealDataBackend, self._symbols, self._n_bars,
+                                     seed, region="train")
         mda     = MarketDataAgent(backend, settings)
         mda.load()   # calls backend.load() → populates backend._real_syms
 
@@ -1771,7 +1886,9 @@ class TeacherAgent:
         from config.settings import HOURLY_SETTINGS
         settings = HOURLY_SETTINGS
 
-        backend = _HourlyRealDataBackend(self._symbols, self.HOURLY_N_BARS, seed)
+        # C4: hourly training data also restricted to the TRAIN region (see daily path).
+        backend = _make_real_backend(_HourlyRealDataBackend, self._symbols,
+                                     self.HOURLY_N_BARS, seed, region="train")
         mda     = MarketDataAgent(backend, settings)
         mda.load()
 

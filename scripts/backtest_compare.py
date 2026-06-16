@@ -9,6 +9,14 @@ Backtest 4 policies side-by-side on real held-out historical data:
 Each policy runs through the SAME real-data backend with Stage 2 realistic
 execution (Almgren-Chriss + asymmetric slippage + IB-style fees + OHLC clip).
 
+OUT-OF-SAMPLE (C4, audit 2026-06-15): evaluation windows are drawn ONLY from the
+chronological TEST region — the most-recent OOS_TEST_FRACTION (default 30%) of each
+symbol's history (backend region="test"). The teacher trains on the earlier TRAIN
+region (region="train"), so train and eval windows are time-disjoint and these
+numbers are genuinely held-out rather than in-sample. NOTE: the numbers only become
+meaningful once the BC/PPO models are RE-TRAINED with the train-region restriction —
+checkpoints trained on the full history are still contaminated.
+
 Reports for each: total_return, annualized_return, sharpe, max_drawdown,
 win_rate, num_trades, avg_pnl_per_trade.
 
@@ -180,11 +188,18 @@ def run_backtest_episode(
     from agents.teacher_agent import _RealDataBackend, _HourlyRealDataBackend
     from config.settings import HOURLY_SETTINGS
 
+    # C4 (audit 2026-06-15): evaluate ONLY on the chronological TEST region. Both
+    # backends carve the most-recent OOS_TEST_FRACTION (default 30%) of each symbol's
+    # history as the out-of-sample TEST slice; training samples region="train" (the
+    # earlier 70%), so these eval windows are time-disjoint from the training windows
+    # and the reported Sharpe is genuinely held-out — not in-sample. (region= is a
+    # keyword arg with default "all", so the 3-positional call signature the teacher
+    # loops + the test monkeypatch rely on is unaffected.)
     settings = HOURLY_SETTINGS if use_hourly else Settings()
     if use_hourly:
-        backend = _HourlyRealDataBackend(UNIVERSE, n_bars, seed)
+        backend = _HourlyRealDataBackend(UNIVERSE, n_bars, seed, region="test")
     else:
-        backend = _RealDataBackend(UNIVERSE, n_bars, seed)
+        backend = _RealDataBackend(UNIVERSE, n_bars, seed, region="test")
 
     mda = MarketDataAgent(backend, settings)
     mda.load()
