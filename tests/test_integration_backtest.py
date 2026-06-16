@@ -74,3 +74,28 @@ def test_backtest_survives_and_reports_a_bad_bar(tmp_path, monkeypatch):
 
     assert orch._skipped_bars >= 1, "the bad bar should have been caught and counted"
     assert orch._bar_count > 0
+
+
+def test_next_step_provides_prevclose_for_realistic_execution():
+    """H2 integration: prices_df must carry prev_close (+ prev_volatility) -- the
+    prior-bar inputs the realistic slippage models need. Without them, the H2-correct
+    AsymmetricSlippage degrades to a no-op pass-through in the backtest_compare / RL
+    execution paths (it returns 0.0 directional pressure when prev_close is absent)."""
+    import numpy as np
+    from agents.market_data import MarketDataAgent, SimulatedLiveBackend
+    from config.settings import Settings
+
+    backend = SimulatedLiveBackend(symbols=["AAA", "BBB"], n_bars=120,
+                                   start="2022-01-03", seed=1)
+    mda = MarketDataAgent(backend, Settings())
+    mda.load()
+
+    _ts1, p1, _f1 = mda.next_step()
+    assert "prev_close" in p1.columns, "prices_df missing prev_close -> asymmetric slippage inert"
+    assert "prev_volatility" in p1.columns
+
+    _ts2, p2, _f2 = mda.next_step()
+    # prev_close on bar 2 must equal bar 1's close (a prior-bar value, no lookahead).
+    assert np.allclose(p2["prev_close"].reindex(p1.index).values, p1["close"].values), (
+        "prev_close is not the previous bar's close -- lookahead or misalignment"
+    )

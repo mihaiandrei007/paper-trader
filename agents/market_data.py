@@ -635,15 +635,26 @@ class MarketDataAgent(BaseAgent):
         """
         Advance one bar. Returns:
           timestamp   — current bar time
-          prices_df   — index=symbol, cols=[open, high, low, close, volume]
+          prices_df   — index=symbol, cols=[open, high, low, close, volume,
+                                            prev_close, prev_volatility]
           features_df — index=symbol, cols=[close, rsi, macd, macd_signal,
                                             sma_short, sma_long, atr, volatility]
         """
         ts = self._timestamps[self._cursor]
+        prev_ts = self._timestamps[self._cursor - 1] if self._cursor > 0 else ts
 
         prices_df = pd.DataFrame(
             {f: self._ohlcv[f].loc[ts] for f in ("open", "high", "low", "close", "volume")}
         )
+        # PRIOR-bar inputs the realistic execution models consume without lookahead:
+        # AsymmetricSlippage uses the opening gap (open vs prev_close) and
+        # AlmgrenChriss uses a pre-bar volatility (audit H2). Both come from the
+        # PREVIOUS bar, so they are known at THIS bar's open -- no same-bar leakage.
+        # Without these columns the asymmetric / vol-scaled slippage silently
+        # degrades to a flat pass-through; this closes that H2 integration gap.
+        prices_df["prev_close"] = self._ohlcv["close"].loc[prev_ts]
+        if "volatility" in self._indicators:
+            prices_df["prev_volatility"] = self._indicators["volatility"].loc[prev_ts]
 
         features_df = pd.DataFrame(
             {"close": self._ohlcv["close"].loc[ts]}
