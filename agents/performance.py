@@ -59,9 +59,11 @@ class MetricsAgent:
     Formulas
     --------
     Daily return:      r_t = (E_t − E_{t-1}) / E_{t-1}
-    Excess return:     e_t = r_t − rf_daily,
-                       where rf_daily = (1 + rf_annual)^(1/252) − 1
-    Sharpe (annual):   mean(e) / std(e) × √252
+    Excess return:     e_t = r_t − rf_period,
+                       where rf_period = (1 + rf_annual)^(1/periods_per_year) − 1
+    Sharpe (annual):   mean(e) / std(e, ddof=1) × √periods_per_year
+                       (explicit rf, ddof=1, explicit annualization — the single
+                        canonical convention shared with backtest_compare; H5)
     Max drawdown:      min( (E_t − peak_t) / peak_t )   over all t
     CAGR:              (E_final / E_initial)^(252 / N) − 1
     Win rate:          #(realized_pnl > 0) / #closed_trades
@@ -143,23 +145,40 @@ class MetricsAgent:
         years = n / 252.0
         return float((equity[-1] / initial) ** (1.0 / years)) - 1.0
 
-    def _sharpe(self, equity: np.ndarray) -> float:
-        """
-        Annualised Sharpe ratio from daily equity readings.
+    # The ONE canonical Sharpe convention for the whole engine (H5, audit
+    # 2026-06-15). Every reported/ranked Sharpe — MetricsReport, PortfolioAgent
+    # metrics, and scripts/backtest_compare — must go through this method so the
+    # numbers are self-consistent. The convention, stated explicitly so it can
+    # never silently drift again:
+    #   * EXCESS return  : daily_return − rf_daily, where
+    #                      rf_daily = (1 + rf_annual)^(1/periods_per_year) − 1
+    #   * dispersion     : SAMPLE std (ddof=1), not population std (ddof=0)
+    #   * annualization  : × √periods_per_year (explicit, not hard-coded √252)
+    # Daily backtests pass periods_per_year=252 (the default); intraday/hourly
+    # runs pass the realized bars/year so annualization isn't biased by a guess.
+    _SHARPE_DDOF = 1   # sample standard deviation — named so the convention is greppable
 
-        rf_daily = (1 + rf_annual)^(1/252) − 1
-        excess   = daily_return − rf_daily
-        sharpe   = mean(excess) / std(excess) × √252
+    def _sharpe(self, equity: np.ndarray,
+                periods_per_year: float = 252.0) -> float:
         """
-        if len(equity) < 2:
+        Annualised Sharpe ratio from equity readings (one reading per bar).
+
+        rf_period = (1 + rf_annual)^(1/periods_per_year) − 1
+        excess    = period_return − rf_period
+        sharpe    = mean(excess) / std(excess, ddof=1) × √periods_per_year
+
+        `periods_per_year` defaults to 252 (daily) and MUST equal the actual
+        sampling frequency of `equity` for the annualization to be correct.
+        """
+        if len(equity) < 2 or periods_per_year <= 0:
             return 0.0
-        returns  = np.diff(equity) / equity[:-1]
-        rf_daily = (1.0 + self._rf) ** (1.0 / 252.0) - 1.0
-        excess   = returns - rf_daily
-        std      = float(np.std(excess, ddof=1))
+        returns   = np.diff(equity) / equity[:-1]
+        rf_period = (1.0 + self._rf) ** (1.0 / periods_per_year) - 1.0
+        excess    = returns - rf_period
+        std       = float(np.std(excess, ddof=self._SHARPE_DDOF))
         if std < 1e-12:
             return 0.0
-        return float(np.mean(excess) / std * math.sqrt(252))
+        return float(np.mean(excess) / std * math.sqrt(periods_per_year))
 
     @staticmethod
     def _max_drawdown(equity: np.ndarray) -> float:
