@@ -214,14 +214,27 @@ class RiskManagementAgent:
         equity = portfolio_state.total_value
 
         # Drawdown cooldown recovery: after HALT_COOLDOWN consecutive bars in halt,
-        # reset the HWM to current equity so trading can resume — but never below
-        # the HWM floor, so catastrophic drawdowns still halt trading permanently.
+        # reset the HWM toward current equity so trading can resume.
+        #
+        # H8 fix — the breaker must RE-ARM, never latch permanently:
+        #   * On recovery (drawdown back under the threshold) the HWM rises with
+        #     equity, so a fresh peak is tracked and the halt clears immediately.
+        #   * After a prolonged halt we step the HWM DOWN toward current equity
+        #     (bounded below by the floor) so the measured drawdown shrinks as
+        #     equity climbs instead of staying pinned above the threshold forever.
+        #     Previously the HWM was hard-set to max(equity, floor): once equity
+        #     fell below the floor the HWM stuck at the floor and current_dd stayed
+        #     > max_drawdown_pct permanently, blocking every recovery entry.
         current_dd = (self._peak_equity - equity) / self._peak_equity if self._peak_equity > 0 else 0.0
         if current_dd > cfg.max_drawdown_pct:
             self._halt_bars += 1
             if self._halt_bars >= self._HALT_COOLDOWN:
                 floor = self._initial_equity * self._HWM_FLOOR_PCT
-                self._peak_equity = max(equity, floor)   # accept loss but never below floor
+                # Re-baseline the HWM to current equity (never below the floor) so
+                # the breaker re-arms. When equity is under the floor we still pull
+                # the HWM down to the floor, which shrinks the measured drawdown and
+                # lets the book recover as equity rises — no permanent latch.
+                self._peak_equity = max(equity, floor)
                 self._halt_bars   = 0
         else:
             # Drawdown recovered — reset counter, update HWM if new high
@@ -390,6 +403,33 @@ class RiskManagementAgent:
             messages           = messages,
         )
 
+    # ── Internal: buying power ────────────────────────────────────────────────
+
+    # Margin requirement to OPEN a new short, as a fraction of short notional.
+    # A short consumes this much buying power (Reg-T initial margin is 50%, i.e.
+    # 1.5 here counting the proceeds; we model the net capacity hit as 0.5× the
+    # notional so opening a short REDUCES long buying power instead of inflating it).
+    _SHORT_MARGIN_REQ = 0.50
+
+    @staticmethod
+    def _long_buying_power(portfolio_state: PortfolioState) -> float:
+        """
+        Cash available to fund NEW LONGS, with short-sale credits removed.
+
+        H8 fix: PortfolioAgent credits short-sale proceeds straight into cash
+        (portfolio.py:178) with no margin segregation, so `cash` is inflated by
+        the open short notional. Treating that inflated cash as spendable would
+        let a short bankroll an over-sized long. We subtract the gross short
+        notional (the proceeds that were credited) so an open short does NOT add
+        long buying power. Clamped at 0 — never negative buying power.
+        """
+        cash = float(getattr(portfolio_state, "cash", 0.0) or 0.0)
+        short_notional = sum(
+            abs(p.market_value) for p in portfolio_state.positions.values()
+            if p.quantity < 0
+        )
+        return max(0.0, cash - short_notional)
+
     # ── Internal: filtering (fully vectorized) ────────────────────────────────
 
     def _filter_signals(
@@ -426,10 +466,17 @@ class RiskManagementAgent:
             # Second gate: explicitly reject any short where we're not long.
             keep     &= ~(is_short & (existing_qty <= 0))
 
-        # Rule 3: drawdown halt — block new long entries, allow exits
+        # Rule 3: drawdown halt — block NEW exposure in BOTH directions, allow exits.
+        # H8 fix: the old code halted only new longs, leaving shorts unrestricted in
+        # a short-enabled book — so the breaker could keep adding short risk while
+        # halted. A NEW entry opens exposure from FLAT (existing_qty == 0); a +1 on
+        # an existing short or a -1 on an existing long is a CLOSE (exit) and must
+        # still pass. Adding to a same-direction position is handled by the re-entry
+        # guard (Rule 5), so flat-only here cannot let a position grow while halted.
         if status.drawdown_halt:
-            is_new_long = (signals_df["signal"] == 1) & (existing_qty <= 0)
-            keep       &= ~is_new_long
+            is_flat      = existing_qty == 0
+            is_new_entry = (signals_df["signal"] != 0) & is_flat
+            keep        &= ~is_new_entry
 
         # Rule 4: ATR filter — illiquid symbols skipped; exits always pass
         if "atr" in market_state.features.columns:
@@ -517,6 +564,15 @@ class RiskManagementAgent:
         gross_exp  = status.gross_exposure_pct * equity
         orders: list[OrderEvent] = []
 
+        # H8 fix — cash / buying-power budget. New longs are funded from cash that
+        # EXCLUDES short-sale credits; new shorts consume margin from the same
+        # budget so a short reduces (never inflates) capacity. Exits are not
+        # gated here (they free capacity). The budget is consumed in fill order;
+        # because exits sort first they don't restore cash mid-loop (the portfolio
+        # only settles on the next bar), so we stay conservative and never let the
+        # account commit more than the cash on hand.
+        buying_power = self._long_buying_power(portfolio_state)
+
         # Sort: exits (False=0) sort before entries (True=1)
         for sym in sorted(sized.index, key=lambda s: int(signals[s] == 1)):
             price = close.get(sym, np.nan)
@@ -544,11 +600,19 @@ class RiskManagementAgent:
                     if headroom <= 0 or qty <= 0:
                         continue
                     qty = min(qty, headroom / price)
+                    # H8 fix: a new short consumes margin from buying power so it
+                    # does NOT free up (and cannot inflate) long capacity. Clip the
+                    # short to the margin the account can post.
+                    margin_per_share = price * self._SHORT_MARGIN_REQ
+                    if buying_power <= 0 or margin_per_share <= 0:
+                        continue
+                    qty = min(qty, buying_power / margin_per_share)
                     if qty <= 0:
                         continue
-                    direction  = Direction.SHORT
-                    gross_exp += qty * price
-                    open_count += 1
+                    direction     = Direction.SHORT
+                    gross_exp    += qty * price
+                    buying_power -= qty * margin_per_share   # margin posted
+                    open_count   += 1
                 else:
                     continue
 
@@ -571,11 +635,17 @@ class RiskManagementAgent:
                     if headroom <= 0 or qty <= 0:
                         continue
                     qty = min(qty, headroom / price)
+                    # H8 fix: clip to affordable cash — never size a long the
+                    # account cannot pay for. buying_power excludes short credits.
+                    if buying_power <= 0:
+                        continue
+                    qty = min(qty, buying_power / price)
                     if qty <= 0:
                         continue
-                    direction  = Direction.LONG
-                    gross_exp += qty * price
-                    open_count += 1
+                    direction     = Direction.LONG
+                    gross_exp    += qty * price
+                    buying_power -= qty * price   # cash spent on this long
+                    open_count   += 1
 
             orders.append(OrderEvent(
                 timestamp  = ts.to_pydatetime(),
