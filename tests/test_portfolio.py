@@ -48,7 +48,9 @@ def test_flat_to_long():
     assert state.cash == pytest.approx(100_000.0 - 10 * 100.0 - 1.0)
     pos = state.positions["AAPL"]
     assert pos.quantity == pytest.approx(10.0)
-    assert pos.avg_cost == pytest.approx(100.0)
+    # H9: entry commission is embedded in the cost basis (100 + 1.0/10),
+    # consistent with the flip path. The fill price (100) still drives market value.
+    assert pos.avg_cost == pytest.approx(100.1)
     # Commission is the only value lost at this point
     assert state.total_value == pytest.approx(100_000.0 - 1.0)
     assert state.realised_pnl == pytest.approx(0.0)
@@ -83,8 +85,9 @@ def test_long_to_flat_with_commissions():
 
     state = pf.get_state()
     assert "AAPL" not in state.positions
-    # PnL = 10 × (110 − 100) − exit commission; entry commission hit cash directly
-    assert state.realised_pnl == pytest.approx(10 * 10.0 - 1.0)
+    # H9: realised PnL subtracts BOTH commissions (entry is in the cost basis,
+    # exit on the close): 10 × (110 − 100) − entry(1) − exit(1) = 98.
+    assert state.realised_pnl == pytest.approx(10 * 10.0 - 1.0 - 1.0)
     assert state.cash == pytest.approx(100_000.0 - 1001.0 + 1099.0)
     assert len(pf.closed_trades) == 1
 
@@ -114,14 +117,16 @@ def test_flat_to_short_and_cover_to_flat():
     state = pf.get_state()
     pos = state.positions["TSLA"]
     assert pos.quantity == pytest.approx(-10.0)
-    assert pos.avg_cost == pytest.approx(100.0)
+    # H9: short entry commission lowers the effective basis (100 − 1.0/10).
+    assert pos.avg_cost == pytest.approx(99.9)
     assert state.cash == pytest.approx(100_000.0 + 999.0)
 
     pf.on_fill(buy("TSLA", 10, 90.0, comm=1.0))     # cover at a profit
 
     state = pf.get_state()
     assert "TSLA" not in state.positions
-    assert state.realised_pnl == pytest.approx(10 * (100.0 - 90.0) - 1.0)
+    # H9: friction-inclusive — gross 10×(100−90) minus entry(1) minus exit(1) = 98.
+    assert state.realised_pnl == pytest.approx(10 * (100.0 - 90.0) - 1.0 - 1.0)
     assert state.cash == pytest.approx(100_000.0 + 999.0 - 901.0)
 
 

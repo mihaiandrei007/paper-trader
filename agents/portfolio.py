@@ -198,17 +198,22 @@ class PortfolioAgent:
     ) -> None:
         if old_qty >= -self._QTY_EPS:
             # ── Adding to long (or opening a new long from flat) ──────────────
-            new_qty = old_qty + qty
+            # Entry commission is embedded into avg_cost (cost basis incl. the
+            # buy-side friction) so a later close books friction-inclusive PnL,
+            # consistent with the flip path (H9). comm_per_sh = comm / qty.
+            new_qty     = old_qty + qty
+            comm_per_sh = (comm / qty) if qty > self._QTY_EPS else 0.0
+            entry_price = price + comm_per_sh
             if abs(old_qty) < self._QTY_EPS:
-                new_avg = price
+                new_avg = entry_price
                 self._entry_times[sym] = ts
             else:
                 # Guard against near-zero denominator (shouldn't happen for
                 # same-sign buys, but defensive).
                 if new_qty < self._QTY_EPS:
-                    new_avg = price
+                    new_avg = entry_price
                 else:
-                    new_avg = (old_qty * old_avg + qty * price) / new_qty
+                    new_avg = (old_qty * old_avg + qty * entry_price) / new_qty
             self._set_position(sym, new_qty, new_avg, price)
 
         else:
@@ -251,15 +256,21 @@ class PortfolioAgent:
     ) -> None:
         if old_qty <= self._QTY_EPS:
             # ── Adding to short (or opening a new short from flat) ───────────
-            new_qty = old_qty - qty
+            # Entry commission is embedded into avg_cost: for a short, friction
+            # LOWERS the effective entry price so a later cover books
+            # friction-inclusive PnL = qty × (entry_after_cost − cover) − exit,
+            # consistent with the flip path (H9). comm_per_sh = comm / qty.
+            new_qty     = old_qty - qty
+            comm_per_sh = (comm / qty) if qty > self._QTY_EPS else 0.0
+            entry_price = price - comm_per_sh
             if abs(old_qty) < self._QTY_EPS:
-                new_avg = price
+                new_avg = entry_price
                 self._entry_times[sym] = ts
             else:
                 # Weighted average entry price for the growing short.
                 denom = abs(new_qty)
-                new_avg = (abs(old_qty) * old_avg + qty * price) / denom \
-                          if denom > self._QTY_EPS else price
+                new_avg = (abs(old_qty) * old_avg + qty * entry_price) / denom \
+                          if denom > self._QTY_EPS else entry_price
             self._set_position(sym, new_qty, new_avg, price)
 
         else:
