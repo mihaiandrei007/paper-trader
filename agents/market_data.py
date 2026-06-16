@@ -30,6 +30,32 @@ from agents.base import BaseAgent
 from config.settings import Settings
 
 
+# ── tz helper ─────────────────────────────────────────────────────────────────
+
+def _to_naive_index(index) -> pd.DatetimeIndex:
+    """Coerce any datetime-like index to a tz-NAIVE DatetimeIndex.
+
+    H21 robustness: the old code did an UNCONDITIONAL `tz_localize(None)`, which
+    (a) raised "Already tz-naive" on tz-naive frames under pandas>=2.0 and
+    (b) raised "Mixed timezones" when a tz-AWARE cached CSV is reparsed across a
+    DST boundary. Both were swallowed by a bare `except: continue`, silently
+    DROPPING the symbol. This helper handles all three cases without dropping:
+      * tz-naive   → returned unchanged
+      * tz-aware   → converted to UTC then made naive
+      * mixed-tz   → reparsed with utc=True (which normalises the offsets) then naive
+    """
+    try:
+        idx = pd.to_datetime(index)
+    except (ValueError, TypeError):
+        # Mixed-offset strings (a tz-aware CSV reparsed across a DST boundary) —
+        # normalise every stamp to UTC first, which yields a single tz.
+        idx = pd.to_datetime(index, utc=True)
+    idx = pd.DatetimeIndex(idx)
+    if idx.tz is not None:
+        idx = idx.tz_convert("UTC").tz_localize(None)
+    return idx
+
+
 # ── Data Backend ABC ──────────────────────────────────────────────────────────
 
 class _DataBackend(ABC):
@@ -269,29 +295,47 @@ class YFinanceBackend(_DataBackend):
         buckets: dict[str, dict[str, pd.Series]] = {f: {} for f in fields}
 
         loaded_syms: list[str] = []
+        dropped_syms: list[tuple[str, str]] = []   # (symbol, reason) for visibility
         for sym in self.symbols:
             cache = self.cache_dir / f"{sym}.csv"
             try:
                 if cache.exists():
                     df = pd.read_csv(cache, index_col=0, parse_dates=True)
-                    df.index = pd.to_datetime(df.index).tz_localize(None)
+                    # H21 fix: tz_localize(None) is UNCONDITIONAL no longer. Cached
+                    # CSVs reload tz-naive on most setups, but a tz-AWARE cache (or a
+                    # tz-aware reparse on pandas>=2.0) made an unconditional call
+                    # raise ("Already tz-naive" / "Mixed timezones"), which the bare
+                    # `except: continue` below swallowed — silently DROPPING the
+                    # symbol after the first cache write. _to_naive_index handles
+                    # naive / aware / mixed-offset indices without dropping.
+                    df.index = _to_naive_index(df.index)
                 else:
+                    # auto_adjust=True → split/dividend-adjusted OHLC (no phantom
+                    # split-day returns); matches download_universe.py and web/app.py.
                     raw = yf.Ticker(sym).history(
                         period=self.period, interval=self.interval, auto_adjust=True
                     )
                     if raw.empty:
+                        dropped_syms.append((sym, "empty download"))
                         continue
                     raw.columns = [c.lower() for c in raw.columns]
                     df = raw[list(fields)].copy()
-                    df.index = pd.to_datetime(df.index).tz_localize(None)
+                    df.index = _to_naive_index(df.index)
                     df.to_csv(cache)
 
                 df.columns = [c.lower() for c in df.columns]
                 for f in fields:
                     buckets[f][sym] = df[f]
                 loaded_syms.append(sym)
-            except Exception:
-                continue   # skip symbols that fail silently
+            except Exception as e:   # noqa: BLE001 — keep the run alive on a bad symbol
+                # Do NOT swallow silently: record so a dropped symbol is visible
+                # rather than corrupting the realised universe undetectably.
+                dropped_syms.append((sym, f"{type(e).__name__}: {e}"))
+                continue
+
+        if dropped_syms:
+            print(f"[market_data] YFinanceBackend dropped {len(dropped_syms)} "
+                  f"symbol(s): {dropped_syms}")
 
         if not loaded_syms:
             raise ValueError(
@@ -396,9 +440,8 @@ class HourlyBackend(_DataBackend):
             try:
                 if cache.exists():
                     df = pd.read_csv(cache, index_col=0, parse_dates=True)
-                    df.index = pd.to_datetime(df.index)
-                    if df.index.tz is not None:
-                        df.index = df.index.tz_localize(None)
+                    # Same H21 robustness as the daily backend (naive/aware/mixed-tz).
+                    df.index = _to_naive_index(df.index)
                 else:
                     raw = yf.Ticker(sym).history(
                         period=self.period, interval="1h", auto_adjust=True
@@ -407,9 +450,7 @@ class HourlyBackend(_DataBackend):
                         continue
                     raw.columns = [c.lower() for c in raw.columns]
                     df = raw[list(fields)].copy()
-                    df.index = pd.to_datetime(df.index)
-                    if df.index.tz is not None:
-                        df.index = df.index.tz_localize(None)
+                    df.index = _to_naive_index(df.index)
                     df.to_csv(cache)
 
                 df.columns = [c.lower() for c in df.columns]
@@ -473,8 +514,17 @@ class IndicatorEngine:
         ret_20d = close.pct_change(20)
         ret_60d = close.pct_change(60)
 
-        # Volume surge vs its own 20-bar average
-        vol_ratio = volume / volume.rolling(20).mean().replace(0, np.nan)
+        # Volume surge vs its own 20-bar average.
+        # H21 fix: the old `.replace(0, np.nan)` only neutralised EXACT-zero means
+        # and let warm-up NaNs / near-zero floats through, so a zero / missing-
+        # volume symbol produced NaN (or +inf) here and rank_vol_ratio collapsed to
+        # a spurious non-finite / uniform value across the cross-section. Guard the
+        # denominator with a small floor, then fill the resulting non-finite ratios
+        # with a NEUTRAL 1.0 (= "volume equals its own average") so a halted / zero-
+        # volume name is treated as unremarkable rather than poisoning the ranks.
+        _vol_mean = volume.rolling(20).mean()
+        vol_ratio = volume / _vol_mean.where(_vol_mean > 1e-9)
+        vol_ratio = vol_ratio.replace([np.inf, -np.inf], np.nan).fillna(1.0)
 
         # Cross-sectional features: each bar, rank/standardise ACROSS symbols
         # (axis=1). Rank-based features are far more stationary across regimes

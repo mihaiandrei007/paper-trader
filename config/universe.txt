@@ -1,0 +1,80 @@
+# Trading universe — one ticker per line. '#' starts a comment; blank lines ignored.
+#
+# ─────────────────────────────────────────────────────────────────────────────
+# SURVIVORSHIP-BIAS WARNING (audit C6, 2026-06-15)
+# ─────────────────────────────────────────────────────────────────────────────
+# This list is loaded by scripts/download_universe.py (and mirrors the UNIVERSE
+# used by the backtest/walk-forward harnesses). It is a CONVENIENCE point-in-time
+# *snapshot*, NOT a point-in-time-correct index membership series. Backtests over
+# 2020-2026 that trade this fixed list are SURVIVORSHIP-BIASED: they only contain
+# names that still exist / are liquid in 2026 and skews returns upward because the
+# delisted/acquired/bankrupt losers of 2020-2026 are absent.
+#
+# Truly unbiased construction would require a HISTORICAL CONSTITUENTS dataset
+# (e.g. S&P 500 membership as-of each rebalance date) so the universe on bar T is
+# exactly the index membership on date T — which this repo does not have.
+#
+# The handful of NON-SURVIVOR / laggard names at the bottom are included to REDUCE
+# (not eliminate) the bias. Residual bias remains large; treat any backtest run on
+# this universe as optimistic. See download_universe.py module docstring.
+# ─────────────────────────────────────────────────────────────────────────────
+
+# ── Mega-cap tech / communication ──
+AAPL
+MSFT
+GOOGL
+AMZN
+NVDA
+META
+TSLA
+AVGO
+ORCL
+CRM
+ADBE
+NFLX
+AMD
+INTC
+QCOM
+CSCO
+
+# ── Financials ──
+JPM
+V
+MA
+BAC
+WFC
+GS
+MS
+C
+
+# ── Healthcare ──
+JNJ
+PFE
+UNH
+MRK
+LLY
+ABBV
+TMO
+ABT
+
+# ── Energy / consumer staples / retail ──
+XOM
+CVX
+COP
+WMT
+HD
+MCD
+KO
+PEP
+
+# ── Non-survivor / laggard names (bias-reduction; still NOT point-in-time) ──
+# These were large/visible in 2020 but underperformed, were acquired, or shrank —
+# including them dilutes (does not remove) the survivorship tilt. yfinance may
+# return short/empty histories for the acquired ones; download_universe skips
+# those gracefully. (Duplicates of names already listed above are de-duplicated
+# by load_universe().)
+T
+PARA
+WBA
+F
+GE
