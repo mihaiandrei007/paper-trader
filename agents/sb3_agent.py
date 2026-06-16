@@ -33,6 +33,53 @@ import pandas as pd
 MODEL_DIR = Path(__file__).resolve().parent.parent / "data" / "training" / "sb3_model"
 
 
+# ── Reproducible seeding (H10) ───────────────────────────────────────────────
+
+def derive_worker_seeds(master_seed: int, n_envs: int) -> list[int]:
+    """
+    Derive `n_envs` decorrelated, reproducible per-worker seeds from ONE master.
+
+    Audit H10: the old code seeded each SubprocVecEnv worker with its INDEX
+    (0,1,2,3) and gave PPO.learn() / torch no seed at all, so the four workers
+    ran small adjacent RNG streams (correlated advantages) and runs matched only
+    by import luck. We use numpy's SeedSequence — its spawn() is explicitly
+    designed to produce statistically-independent child streams from a single
+    parent — so:
+      • same master_seed  ⇒ identical seed list (reproducible)
+      • different indices  ⇒ well-separated 32-bit seeds (decorrelated workers)
+
+    Returns Python ints in [0, 2**32) suitable for Gymnasium env seeds, torch,
+    and SB3 (all of which expect a uint32-range integer).
+    """
+    ss = np.random.SeedSequence(int(master_seed))
+    children = ss.spawn(int(n_envs))
+    # generate_state(1) draws one uint32 per child stream — independent across
+    # children, deterministic given the master.
+    return [int(child.generate_state(1, dtype=np.uint32)[0]) for child in children]
+
+
+def seed_everything(seed: int) -> None:
+    """
+    Seed numpy, torch (CPU + CUDA) and SB3's global RNG from one master seed.
+
+    Called once at the top of a training run so the whole stack is reproducible.
+    torch / SB3 are imported lazily so this module stays importable without them.
+    """
+    np.random.seed(int(seed) % (2**32))
+    try:
+        import torch
+        torch.manual_seed(int(seed))
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(int(seed))
+    except Exception:
+        pass
+    try:
+        from stable_baselines3.common.utils import set_random_seed
+        set_random_seed(int(seed))
+    except Exception:
+        pass
+
+
 # ── Learner proxy (picklable, minimal) ───────────────────────────────────────
 
 class _LearnerProxy:
@@ -215,6 +262,7 @@ class SB3Trainer:
         use_real_data:  bool = True,
         use_hourly:     bool = False,
         n_envs:         int  = 4,   # parallel worker processes for PPO rollout
+        seed:           int  = 42,  # master seed — workers/torch/PPO derive from this (H10)
     ) -> None:
         self._symbols       = symbols
         self._learner       = learner
@@ -223,6 +271,7 @@ class SB3Trainer:
         self._use_real_data = use_real_data
         self._use_hourly    = use_hourly
         self._n_envs        = max(1, n_envs)
+        self._seed          = int(seed)   # single logged master seed
 
         self._thread:    Optional[threading.Thread] = None
         self._stop_flag  = threading.Event()
@@ -237,10 +286,39 @@ class SB3Trainer:
 
     # ── Public API ─────────────────────────────────────────────────────────
 
+    def scaler_ready(self) -> bool:
+        """
+        True iff the learner's feature scaler is fitted (H3).
+
+        Training MUST NOT start while this is False: every SubprocVecEnv worker
+        is built from a _LearnerProxy snapshot taken at trainer-thread start, so
+        an unfitted snapshot makes every training observation RAW, while
+        load_best_model later reads the now-fitted scaler and feeds the deployed
+        policy normalized inputs it never trained on (out-of-distribution).
+        Under SubprocVecEnv the workers cannot see a later parent fit, so the
+        only robust contract is: refuse to start until the scaler is fitted.
+        """
+        return bool(getattr(self._learner, "is_scaler_fitted", False))
+
     def start(self, total_steps: Optional[int] = None) -> bool:
-        """Start training in background. Returns False if already running."""
+        """Start training in background. Returns False if already running OR if
+        the feature scaler is not yet fitted (H3 — refuse to train on raw obs)."""
         with self._lock:
             if self._is_training:
+                return False
+            # H3: hard gate — never train on raw observations while inference
+            # normalizes. Broadcast a loud warning and refuse to start.
+            if not self.scaler_ready():
+                self._error = (
+                    "scaler NOT fitted — refusing to start PPO training on raw "
+                    "observations (would be out-of-distribution vs. normalized "
+                    "inference). Accumulate calibration transitions and fit the "
+                    "scaler first."
+                )
+                self._broadcast({
+                    "type":    "sb3_error",
+                    "message": self._error,
+                })
                 return False
             if total_steps is not None:
                 self._total_steps = total_steps
@@ -316,9 +394,31 @@ class SB3Trainer:
 
         n_envs = self._n_envs
 
+        # H10: seed the whole stack from ONE master seed so the run is
+        # reproducible (numpy/torch/SB3 global RNG).
+        seed_everything(self._seed)
+        self._broadcast({
+            "type":    "sb3_status",
+            "message": f"master seed = {self._seed} (workers/torch/PPO derived)",
+        })
+
+        # H3: the proxy snapshots the scaler arrays NOW and ships them to every
+        # worker. If the scaler were unfitted here, every worker would train on
+        # raw obs. start() already gates on scaler_ready(), but assert defensively
+        # in case _do_train is ever entered another way.
+        if not self.scaler_ready():
+            raise RuntimeError(
+                "scaler NOT fitted at training start — would train on raw "
+                "observations (H3). Refusing."
+            )
+
         # Build a minimal picklable proxy — avoids sending the full replay
         # buffer (~tens of MB) to each subprocess worker.
         proxy = _LearnerProxy(self._learner)
+
+        # H10: per-worker seeds derived from the single master seed via
+        # SeedSequence.spawn — decorrelated AND reproducible (was: seed=i).
+        worker_seeds = derive_worker_seeds(self._seed, n_envs)
 
         factories = [
             _EnvFactory(
@@ -326,7 +426,7 @@ class SB3Trainer:
                 learner_proxy = proxy,
                 use_real_data = self._use_real_data,
                 use_hourly    = self._use_hourly,
-                seed          = i,          # different seed per worker
+                seed          = worker_seeds[i],   # decorrelated per-worker seed
             )
             for i in range(n_envs)
         ]
@@ -413,6 +513,7 @@ class SB3Trainer:
                 max_grad_norm = 0.5,            # critical: financial rewards can spike
                 target_kl     = 0.03,           # early-stop updates that drift too far
                 policy_kwargs = dict(net_arch=[256, 256]),
+                seed          = self._seed,     # H10: seed PPO's internal RNG
                 verbose       = 0,
             )
 
