@@ -52,14 +52,31 @@ class Transition:
 
 class ReplayBuffer:
     """
-    Infinite-capacity replay buffer.
-    - Hot buffer: last RAM_CAP transitions kept in RAM for fast sampling
-    - Cold store: all older transitions flushed to Parquet shards on disk
-    - total_count tracks RAM + disk so the learner never forgets anything
+    Bounded replay buffer (RAM-only).
+
+    - Hot buffer: last RAM_CAP transitions kept in RAM for fast sampling.
+    - Elite buffer: best (highest-|reward|, non-demo) experiences, separate ring.
+
+    H11 (audit 2026-06-15): there is NO cold store anymore. Older transitions used
+    to be flushed to Parquet shards under data/training/archive/, but NO code path
+    ever read them back — `sample_prioritized` draws ONLY from `self._buf` (RAM) and
+    `self._elite`, and nothing in the repo calls `pd.read_parquet` on ARCHIVE_DIR.
+    The shards were a pure write-only cold store (~447 shards / ~20 GB, unbounded,
+    never pruned, not even deleted by `clear()`), paying full disk cost for zero
+    training benefit. We confirmed the read path never touches them, so we stopped
+    writing them entirely and made the RAM buffer a bounded `deque(maxlen=RAM_CAP)`
+    that drops its oldest transition on overflow (O(1), no disk I/O).
+
+    `_disk_count` / `_shard_idx` are retained (always 0 / unchanged) only for pickle
+    backward-compatibility with old buffer snapshots and the teacher's save path;
+    `total_count` therefore now effectively reports the RAM count.
     """
 
     RAM_CAP        = 100_000     # max transitions kept in RAM at once (raised from 50K)
-    SHARD_SIZE     = 50_000      # rows per Parquet shard file
+    # H11: SHARD_SIZE / ARCHIVE_DIR are dead — kept only so old pickles and the
+    # teacher's snapshot code that references _shard_idx still load. No shard is
+    # ever written. The cold-store flush (_flush_oldest_unsafe) was removed.
+    SHARD_SIZE     = 50_000      # DEPRECATED (unused) — see H11 note above
     ARCHIVE_DIR    = Path(__file__).resolve().parent.parent / "data" / "training" / "archive"
     ELITE_CAP       = 10_000      # elite ring-buffer size (raised from 2k — fills too fast otherwise)
     ELITE_THRESHOLD  = 0.003      # |reward| above this → qualifies for elite buffer
@@ -67,10 +84,12 @@ class ReplayBuffer:
     MAX_DEMO_FLOOR   = 200        # always allow at least this many demos regardless of buffer size
 
     def __init__(self) -> None:
-        self._buf:        deque[Transition] = deque()
+        # H11: bounded RAM deque — oldest transition is auto-evicted on overflow
+        # (we mirror that eviction in push() to keep _demo_count accurate). No disk.
+        self._buf:        deque[Transition] = deque(maxlen=self.RAM_CAP)
         self._elite:      deque[Transition] = deque(maxlen=self.ELITE_CAP)  # best experiences only
-        self._disk_count: int               = 0        # transitions flushed to disk
-        self._shard_idx:  int               = 0        # next shard file number
+        self._disk_count: int               = 0        # DEPRECATED — always 0 (H11, no cold store)
+        self._shard_idx:  int               = 0        # DEPRECATED — retained for pickle compat
         self._demo_count: int               = 0        # RAM demo count for cap enforcement
         self._lock:       threading.Lock    = threading.Lock()
 
@@ -81,8 +100,11 @@ class ReplayBuffer:
             self._disk_count = 0
         if not hasattr(self, "_shard_idx"):
             self._shard_idx = 0
-        if not hasattr(self, "_buf"):
-            self._buf = deque()
+        # H11: older pickles carry an UNBOUNDED _buf deque. Rebuild it as a bounded
+        # deque(maxlen=RAM_CAP) keeping the most-recent transitions, so loaded
+        # buffers also stop growing without limit.
+        existing = getattr(self, "_buf", None)
+        self._buf = deque(existing if existing is not None else (), maxlen=self.RAM_CAP)
         if not hasattr(self, "_elite"):
             self._elite = deque(maxlen=self.ELITE_CAP)
         if not hasattr(self, "_demo_count"):
@@ -100,13 +122,21 @@ class ReplayBuffer:
                 max_demos = max(self.MAX_DEMO_FLOOR, int(len(self._buf) * self.DEMO_CAP_FRAC))
                 if self._demo_count >= max_demos:
                     return   # demo cap reached — discard transition
+
+            # H11: bounded deque. If we're at capacity, appending will silently evict
+            # the OLDEST transition; do that eviction explicitly first so _demo_count
+            # stays consistent (the auto-eviction wouldn't update it otherwise).
+            if len(self._buf) >= self.RAM_CAP and self._buf:
+                evicted = self._buf.popleft()
+                if evicted.params.get("source") == "demo":
+                    self._demo_count = max(0, self._demo_count - 1)
+
+            if is_demo:
                 self._demo_count += 1
             self._buf.append(t)
             # Siphon non-demo high-reward transitions into elite buffer
             if abs(t.reward) >= self.ELITE_THRESHOLD and not is_demo:
                 self._elite.append(t)
-            if len(self._buf) >= self.RAM_CAP * 1.2:
-                self._flush_oldest_unsafe(self.RAM_CAP // 5)
 
     def __len__(self) -> int:
         with self._lock:
@@ -141,41 +171,18 @@ class ReplayBuffer:
         return state
 
     def clear(self) -> None:
-        """Clear RAM buffer and elite buffer.  Disk shards are NOT deleted."""
+        """Clear RAM buffer and elite buffer."""
         with self._lock:
             self._buf.clear()
             self._elite.clear()
             self._demo_count = 0
 
-    def _flush_oldest_unsafe(self, n: int) -> None:
-        """Write oldest n transitions to a Parquet shard. Must be called with self._lock held."""
-        import json as _json
-        self.ARCHIVE_DIR.mkdir(parents=True, exist_ok=True)
-        chunk = [self._buf.popleft() for _ in range(min(n, len(self._buf)))]
-        # Keep demo count in sync when demos are flushed to disk
-        self._demo_count -= sum(1 for t in chunk if t.params.get("source") == "demo")
-        self._demo_count  = max(0, self._demo_count)   # guard against integer drift
-
-        states      = np.stack([t.state      for t in chunk])
-        actions     = np.stack([t.action     for t in chunk])
-        rewards     = np.array([t.reward     for t in chunk], dtype=float)
-        next_states = np.stack([t.next_state for t in chunk])
-
-        rows: dict = {}
-        for i in range(states.shape[1]):
-            rows[f"s_{i}"] = states[:, i]
-        for i in range(actions.shape[1]):
-            rows[f"a_{i}"] = actions[:, i]
-        rows["reward"] = rewards
-        for i in range(next_states.shape[1]):
-            rows[f"ns_{i}"] = next_states[:, i]
-        rows["params_json"] = [_json.dumps(t.params) for t in chunk]
-
-        df = pd.DataFrame(rows)
-        path = self.ARCHIVE_DIR / f"shard_{self._shard_idx:06d}.parquet"
-        df.to_parquet(path, index=False)
-        self._disk_count += len(chunk)
-        self._shard_idx  += 1
+    # H11 (audit 2026-06-15): `_flush_oldest_unsafe` (which appended the oldest RAM
+    # transitions to data/training/archive/shard_*.parquet) has been REMOVED. The
+    # sampler never read those shards back, so they were an unbounded write-only
+    # cold store (~20 GB) with zero training value. Overflow is now handled by the
+    # bounded `deque(maxlen=RAM_CAP)` in push(), which evicts the oldest in O(1)
+    # with no disk I/O. No replacement reader is needed — cold replay was unused.
 
     def sample_prioritized(
         self,

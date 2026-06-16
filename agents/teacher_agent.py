@@ -203,13 +203,42 @@ class _ScenarioBackend(_DataBackend):
 
             prices = 100.0 * np.exp(np.cumsum(log_ret))
 
-            # Flash crash shock
+            # Flash crash shock + gradual V-recovery.
+            #
+            # H17 (audit 2026-06-15): the previous recovery loop multiplied an
+            # ever-growing slice once per bar — `prices[cb+i:] *= (1+crash/rec)`
+            # for i in range(rec) — so the tail bars were compounded up to `rec`
+            # times by `(1+crash/rec)^rec ≈ exp(crash_pct)`. The net tail multiplier
+            # was therefore (1-crash_pct)·exp(crash_pct), a distorted compounding
+            # curve that, for a 30% crash, plateaued at ~94% of the pre-crash level
+            # and NEVER returned to it — the V never closed. (The audit described
+            # this as an overshoot ABOVE pre-crash; re-deriving the factor shows it
+            # actually under-recovers, but either way the synthetic path is wrong:
+            # the recovery must end AT the pre-crash level, not above or persistently
+            # below it.)
+            #
+            # Correct model: a flash crash drops the price by `crash_pct`, then it
+            # ramps back UP TOWARD (never past) the pre-crash path over `rec` bars.
+            # We express this as a per-bar multiplicative factor on the underlying
+            # GBM path that starts at (1-crash_pct) on the crash bar and rises
+            # LINEARLY back to 1.0 (full recovery, exactly the pre-crash level) by
+            # the end of the recovery window, then stays at 1.0 afterward. Because
+            # the factor never exceeds 1.0, the recovered price approaches but does
+            # not overshoot the pre-crash level.
             if sc.type == ScenarioType.FLASH_CRASH and sc.crash_bar is not None:
-                cb = min(sc.crash_bar, n_total - 1)
-                prices[cb:] *= (1.0 - sc.crash_pct)
+                cb  = min(sc.crash_bar, n_total - 1)
                 rec = min(25, n_total - cb)
-                for i in range(rec):
-                    prices[cb + i:] *= (1.0 + sc.crash_pct / rec)
+                factor = np.ones(n_total)
+                if rec > 1:
+                    # ramp[0] = (1-crash_pct) on the crash bar → 1.0 at bar cb+rec-1
+                    ramp = (1.0 - sc.crash_pct) + sc.crash_pct * (
+                        np.arange(rec) / (rec - 1)
+                    )
+                else:
+                    ramp = np.array([1.0 - sc.crash_pct])
+                factor[cb : cb + rec] = ramp
+                factor[cb + rec :] = 1.0   # fully recovered, no overshoot
+                prices = prices * factor
 
             # Choppy: replace GBM with Ornstein-Uhlenbeck (continuous mean-reversion).
             # Old snap-every-12-bars approach created discontinuous jumps that
@@ -421,7 +450,13 @@ class _RealDataBackend(_DataBackend):
         # Step 2: if too few, pad with random available tickers
         if len(sym_data) < max(1, len(self._requested) // 2):
             available = self.available_tickers()
-            rng.shuffle(available)
+            # H18 (audit 2026-06-15): `rng.shuffle(available)` is a NO-OP here —
+            # `rng` is a numpy Generator and `available` is a plain Python list, so
+            # Generator.shuffle copies the list to an ndarray, shuffles the COPY,
+            # and discards it; the original list stays in alphabetical (glob) order,
+            # meaning the same tickers were padded in deterministically every time.
+            # `rng.permutation` returns a genuinely shuffled ndarray we rebind.
+            available = list(rng.permutation(np.asarray(available, dtype=object)))
             for ticker in available:
                 if len(sym_data) >= len(self._requested):
                     break
@@ -548,7 +583,10 @@ class _HourlyRealDataBackend(_DataBackend):
 
         if len(sym_data) < max(1, len(self._requested) // 2):
             available = self.available_tickers()
-            rng.shuffle(available)
+            # H18 (audit 2026-06-15): same no-op as in _RealDataBackend — shuffling
+            # a Python list with a numpy Generator does nothing. Use permutation so
+            # the hourly fallback universe is genuinely randomized per seed.
+            available = list(rng.permutation(np.asarray(available, dtype=object)))
             for ticker in available:
                 if len(sym_data) >= len(self._requested):
                     break
@@ -2386,68 +2424,81 @@ class TeacherAgent:
                 pass   # logging itself failed — nothing left to do
 
         def _do_save() -> None:
-            # 1. Replay buffer pickle (largest file, ~216 MB).
-            # Deadlock avoidance: take a snapshot of the buffer under lock
-            # (fast, just deque→list pointer copies), release the lock, then
-            # pickle the snapshot outside the lock. This:
-            #   (a) removes any risk of self-deadlock if pickle internals
-            #       ever reach back into a locked method
-            #   (b) stops blocking episode-worker push()es for the duration
-            #       of the ~200MB pickle write (multiple seconds)
+            # H19 (audit 2026-06-15): the whole body is wrapped in try/FINALLY so
+            # the in-flight guard is ALWAYS released, regardless of how this thread
+            # exits. Previously `self._save_in_flight = False` lived only at the
+            # very end; any exception that escaped the per-step try/excepts — an
+            # error in the property access / import / snapshot setup that sits
+            # OUTSIDE them, or a BaseException such as KeyboardInterrupt/SystemExit
+            # that `except Exception` does not catch — left the flag stuck True, so
+            # the guard at the top of _save_buffer skipped EVERY subsequent save for
+            # the rest of the process: the buffer and weights silently stopped
+            # persisting until restart. The finally makes a failed save unable to
+            # permanently disable saving.
             try:
-                from collections import deque as _deque
-                from agents.learning_agent import ReplayBuffer as _RB
-                live = self._learner._buffer
-                with live._lock:
-                    snapshot = _RB()
-                    # Scalar fields
-                    snapshot._disk_count = live._disk_count
-                    snapshot._shard_idx  = live._shard_idx
-                    snapshot._demo_count = live._demo_count
-                    # Collections — iterate under lock so no concurrent mutation
-                    snapshot._buf   = _deque(live._buf)
-                    snapshot._elite = _deque(live._elite, maxlen=_RB.ELITE_CAP)
-                # Lock released. Now pickle the snapshot at our leisure.
-                tmp = BUFFER_PATH.with_suffix(".tmp")
-                with open(tmp, "wb") as f:
-                    pickle.dump(snapshot, f)
-                tmp.replace(BUFFER_PATH)
-            except Exception as exc:
-                _log_save_err("buffer pickle", exc)
-
-            # 2. Scenario weight JSON
-            try:
-                weights_path = TRAINING_DIR / "scenario_weights.json"
-                with open(weights_path, "w", encoding="utf-8") as f:
-                    json.dump({k.value: v for k, v in self._weights.items()}, f)
-            except Exception as exc:
-                _log_save_err("scenario_weights", exc)
-
-            # 3. Frozen scaler — snapshot fields under lock to avoid
-            #    torn reads if fit_scaler_on_buffer runs concurrently.
-            if self._learner.is_scaler_fitted:
+                # 1. Replay buffer pickle (largest file, ~216 MB).
+                # Deadlock avoidance: take a snapshot of the buffer under lock
+                # (fast, just deque→list pointer copies), release the lock, then
+                # pickle the snapshot outside the lock. This:
+                #   (a) removes any risk of self-deadlock if pickle internals
+                #       ever reach back into a locked method
+                #   (b) stops blocking episode-worker push()es for the duration
+                #       of the ~200MB pickle write (multiple seconds)
                 try:
-                    # Snapshot inside the buffer lock — fit_scaler_on_buffer
-                    # swaps these arrays while holding the same lock.
-                    with self._learner._buffer._lock:
-                        scaler_mean = self._learner._scaler_mean
-                        scaler_std  = self._learner._scaler_std
-                        n_sym_feat  = self._learner._n_sym_features
-                        # Defensive copies so subsequent mutation can't corrupt
-                        mean_copy = None if scaler_mean is None else scaler_mean.copy()
-                        std_copy  = None if scaler_std  is None else scaler_std.copy()
-                    if mean_copy is not None and std_copy is not None:
-                        np.savez(
-                            TRAINING_DIR / "scaler.npz",
-                            mean           = mean_copy,
-                            std            = std_copy,
-                            n_sym_features = np.array([n_sym_feat]),
-                        )
+                    from collections import deque as _deque
+                    from agents.learning_agent import ReplayBuffer as _RB
+                    live = self._learner._buffer
+                    with live._lock:
+                        snapshot = _RB()
+                        # Scalar fields
+                        snapshot._disk_count = live._disk_count
+                        snapshot._shard_idx  = live._shard_idx
+                        snapshot._demo_count = live._demo_count
+                        # Collections — iterate under lock so no concurrent mutation
+                        snapshot._buf   = _deque(live._buf)
+                        snapshot._elite = _deque(live._elite, maxlen=_RB.ELITE_CAP)
+                    # Lock released. Now pickle the snapshot at our leisure.
+                    tmp = BUFFER_PATH.with_suffix(".tmp")
+                    with open(tmp, "wb") as f:
+                        pickle.dump(snapshot, f)
+                    tmp.replace(BUFFER_PATH)
                 except Exception as exc:
-                    _log_save_err("scaler npz", exc)
+                    _log_save_err("buffer pickle", exc)
 
-            # Release the in-flight flag so next save can start
-            self._save_in_flight = False
+                # 2. Scenario weight JSON
+                try:
+                    weights_path = TRAINING_DIR / "scenario_weights.json"
+                    with open(weights_path, "w", encoding="utf-8") as f:
+                        json.dump({k.value: v for k, v in self._weights.items()}, f)
+                except Exception as exc:
+                    _log_save_err("scenario_weights", exc)
+
+                # 3. Frozen scaler — snapshot fields under lock to avoid
+                #    torn reads if fit_scaler_on_buffer runs concurrently.
+                if self._learner.is_scaler_fitted:
+                    try:
+                        # Snapshot inside the buffer lock — fit_scaler_on_buffer
+                        # swaps these arrays while holding the same lock.
+                        with self._learner._buffer._lock:
+                            scaler_mean = self._learner._scaler_mean
+                            scaler_std  = self._learner._scaler_std
+                            n_sym_feat  = self._learner._n_sym_features
+                            # Defensive copies so subsequent mutation can't corrupt
+                            mean_copy = None if scaler_mean is None else scaler_mean.copy()
+                            std_copy  = None if scaler_std  is None else scaler_std.copy()
+                        if mean_copy is not None and std_copy is not None:
+                            np.savez(
+                                TRAINING_DIR / "scaler.npz",
+                                mean           = mean_copy,
+                                std            = std_copy,
+                                n_sym_features = np.array([n_sym_feat]),
+                            )
+                    except Exception as exc:
+                        _log_save_err("scaler npz", exc)
+            finally:
+                # Always release the in-flight flag so a failed/aborted save can
+                # never permanently block future persistence.
+                self._save_in_flight = False
 
         threading.Thread(target=_do_save, daemon=True).start()
 
