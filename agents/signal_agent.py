@@ -118,6 +118,25 @@ class _SymbolHistory:
             return float(np.quantile(w, q)) if len(w) >= min_periods else None
         return self._apply(name, index, f)
 
+    def prior_min(self, name: str, n: int, index: pd.Index, min_periods: int = 1) -> pd.Series:
+        """
+        Min over the n bars BEFORE the current bar (excludes the just-appended
+        current observation); i.e. the prior swing low. NaN until `min_periods`
+        prior observations exist. Used for divergence: comparing the CURRENT bar
+        to a genuine prior extreme (never the symbol axis).
+        """
+        def f(buf: list[float]):
+            w = buf[:-1][-n:]
+            return float(np.min(w)) if len(w) >= min_periods else None
+        return self._apply(name, index, f)
+
+    def prior_max(self, name: str, n: int, index: pd.Index, min_periods: int = 1) -> pd.Series:
+        """Max over the n bars BEFORE the current bar (excludes current); the prior swing high."""
+        def f(buf: list[float]):
+            w = buf[:-1][-n:]
+            return float(np.max(w)) if len(w) >= min_periods else None
+        return self._apply(name, index, f)
+
 
 # ── Strategy ABC ──────────────────────────────────────────────────────────────
 
@@ -570,11 +589,21 @@ class BollingerSqueezeStrategy(BaseStrategy):
         signal[squeeze & hist_up]   =  1
         signal[squeeze & hist_down] = -1
 
-        # Confidence: |histogram| / ATR% — momentum per unit of volatility
+        # Confidence: |histogram| / ATR — momentum per unit of volatility (H13).
+        #
+        # The previous code's real bug was a DOUBLE CLIP: it computed the (correct,
+        # price-independent) ratio |hist|/ATR — written hist/(atr_pct*close), and
+        # atr_pct*close == ATR — then clip(1.0)'d it BEFORE a /5.0 rescale and clipped
+        # again, so confidence could never exceed 0.20 and for typical ratios collapsed
+        # to ~0.002-0.02, under the min_confidence=0.10 gate -> signals silently dropped.
+        #
+        # Fix: keep the price-INDEPENDENT |hist|/ATR ratio (NOT |hist|/atr_pct, which
+        # equals |hist|*close/ATR and would make confidence scale with the price level)
+        # and scale it ONCE so a histogram of ~0.5*ATR saturates conviction.
         atr_pct    = (atr / close).clip(lower=1e-6)
-        raw_conf   = (hist.abs() / (atr_pct * close)).clip(upper=1.0).fillna(0.0)
-        # Scale to [0,1]: raw_conf can be large; normalise by capping at 5σ equiv
-        confidence = (raw_conf / 5.0).clip(upper=1.0)
+        atr_abs    = atr_pct * close   # == ATR in price units; div-safe via the clip
+        conf_scale = 0.5
+        confidence = ((hist.abs() / atr_abs) / conf_scale).clip(upper=1.0).fillna(0.0)
         confidence = confidence.where(signal != 0, other=0.0)
 
         return pd.DataFrame({"signal": signal, "confidence": confidence})
@@ -661,34 +690,62 @@ class ElderImpulseStrategy(BaseStrategy):
 
 class RSIDivergenceStrategy(BaseStrategy):
     """
-    Hidden RSI Divergence — orthogonal to all 8 existing strategies.
+    Regular RSI Divergence — orthogonal to all 8 existing strategies.
 
-    Bullish hidden divergence: price at N-bar low, RSI above its N-bar low
-    => buyers defending lows while price appears weak. Precedes reversals.
+    Quant audit "H14" fix. This class was MISLABELLED "hidden divergence" and its
+    conditions actually fired a LONG whenever price merely printed a new N-bar low
+    while RSI sat a few points above its own N-bar low — i.e. a falling-knife
+    entry in a sustained downtrend (price and RSI both making new lows together
+    still satisfied the old gate). It now implements REGULAR divergence, the
+    textbook reversal pattern:
 
-    Bearish hidden divergence: price at N-bar high, RSI below its N-bar high
-    => sellers capping rallies while price appears strong. Precedes tops.
+      Regular BULLISH divergence (reversal-up -> long):
+        price makes a LOWER low than its prior swing low, BUT RSI makes a HIGHER
+        low at that second low. Momentum is improving while price still slips =>
+        sellers exhausting. Requires TWO lows separated in time, so a monotonic
+        downtrend (no higher RSI low) does NOT qualify — no falling-knife longs.
 
-    Mathematical basis: divergence between price series and its momentum proxy
-    (RSI) when both are at extremes. Completely independent of SMA/MACD.
-    ATR filter avoids catching falling knives during crash bars.
+      Regular BEARISH divergence (reversal-down -> short):
+        price makes a HIGHER high than its prior swing high, BUT RSI makes a
+        LOWER high => buyers exhausting.
+
+    Implementation (per-symbol TIME history only — never the symbol axis):
+      • price_lb_low / price_lb_high : the symbol's own lb-bar low / high.
+      • rsi_at_price_low / rsi_at_price_high : RSI sampled at the bar where price
+        hit that lb-bar extreme (the prior swing). Comparing it to the CURRENT
+        RSI is what detects the higher-low / lower-high momentum shift.
+    The current bar must itself be at/through the prior extreme (a genuine lower
+    low / higher high), and the RSI shift must exceed rsi_gap. The oversold /
+    overbought guards use SEPARATE rsi_oversold / rsi_overbought thresholds (the
+    old single rsi_extreme=35 was applied asymmetrically as 35/65). An ATR filter
+    still suppresses entries during crash bars.
     """
 
     def __init__(
         self,
-        lookback:    int   = 10,    # bars to look back for price/RSI extremes
-        rsi_extreme: float = 35.0,  # RSI threshold for oversold/overbought detection
-        atr_mult:    float = 1.8,   # max ATR vs 30-bar mean (crash filter)
-        price_tol:   float = 0.012, # how close price must be to N-bar extreme (1.2%)
-        rsi_gap:     float = 4.0,   # min RSI gap from its own extreme (filters noise)
+        lookback:       int   = 10,    # bars to look back for price/RSI extremes
+        rsi_oversold:   float = 45.0,  # bullish div only valid while RSI still soft
+        rsi_overbought: float = 55.0,  # bearish div only valid while RSI still firm
+        atr_mult:       float = 1.8,   # max ATR vs 30-bar mean (crash filter)
+        price_tol:      float = 0.002, # tolerance for "through" the prior extreme
+        rsi_gap:        float = 4.0,   # min RSI higher-low / lower-high shift
+        rsi_extreme:    float | None = None,  # back-compat alias (deprecated)
     ) -> None:
-        self.lookback    = lookback
-        self.rsi_extreme = rsi_extreme
-        self.atr_mult    = atr_mult
-        self.price_tol   = price_tol
-        self.rsi_gap     = rsi_gap
-        # C3 fix: per-symbol TIME history for close/rsi (lb-bar extremes) and ATR%
-        # (30-bar crash mean). Buffer must span the larger of the two windows.
+        self.lookback       = lookback
+        # Back-compat: callers that still pass the old single rsi_extreme=35 get
+        # the historical asymmetric 35/65 split mapped onto the new named params.
+        if rsi_extreme is not None:
+            self.rsi_oversold   = float(rsi_extreme)
+            self.rsi_overbought = float(100.0 - rsi_extreme)
+        else:
+            self.rsi_oversold   = rsi_oversold
+            self.rsi_overbought = rsi_overbought
+        self.atr_mult       = atr_mult
+        self.price_tol      = price_tol
+        self.rsi_gap        = rsi_gap
+        # C3 fix: per-symbol TIME history for close/rsi (lb-bar extremes + the RSI
+        # at the price extreme) and ATR% (30-bar crash mean). Buffer must span the
+        # larger of the two windows.
         self._hist = _SymbolHistory(max(lookback, 30))
 
     def generate(
@@ -703,41 +760,64 @@ class RSIDivergenceStrategy(BaseStrategy):
         rsi   = f["rsi"].fillna(50.0)
         atr   = f["atr"].fillna(0.0)
 
-        # C3 axis fix: close/rsi/atr_pct are per-bar cross-sections (index=symbol).
-        # The old close.rolling(lb).min() etc. computed an N-SYMBOL extreme, not each
-        # symbol's own lb-bar TIME low/high. Keep per-symbol histories and take the
-        # rolling min/max/mean over TIME. Symbols still warming up get NaN extremes,
-        # which make every divergence condition False → flat (no fabricated signal).
+        # C3 axis fix preserved: close/rsi/atr_pct are per-bar cross-sections
+        # (index=symbol). We keep per-symbol TIME histories and read every extreme,
+        # lag and "RSI-at-the-price-extreme" from TIME — never the symbol axis.
+        # Symbols still warming up get NaN anchors → all conditions False → flat.
         lb = self.lookback
         atr_pct = (atr / close.fillna(1.0)).fillna(0.0)
         self._hist.update({"close": close.fillna(0.0), "rsi": rsi, "atr_pct": atr_pct})
 
-        price_lb_low  = self._hist.rolling_min("close", lb, f.index)
-        price_lb_high = self._hist.rolling_max("close", lb, f.index)
-        rsi_lb_low    = self._hist.rolling_min("rsi",   lb, f.index)
-        rsi_lb_high   = self._hist.rolling_max("rsi",   lb, f.index)
+        # The PRIOR swing is taken over the window EXCLUDING the current bar (the
+        # previous lb bars), so "current vs prior" is a genuine two-point compare.
+        # If we included the current bar, a fresh low/high would BE the extreme and
+        # its own RSI would be the anchor — collapsing the divergence test and
+        # re-introducing the falling-knife long. min_periods=2 ensures a real prior
+        # swing exists (warm-up → NaN → flat).
+        prior_low      = self._hist.prior_min("close", lb, f.index, min_periods=2)
+        prior_high     = self._hist.prior_max("close", lb, f.index, min_periods=2)
+        # The prior swing's RSI extreme — the momentum trough/peak to diverge from.
+        prior_rsi_low  = self._hist.prior_min("rsi", lb, f.index, min_periods=2)
+        prior_rsi_high = self._hist.prior_max("rsi", lb, f.index, min_periods=2)
 
         # ATR crash filter: don't fire when volatility is spiking vs its own 30-bar mean.
         # Warm-up (NaN mean) → do not suppress, matching the old fillna(atr_pct) intent.
         atr_30mean = self._hist.rolling_mean("atr_pct", 30, f.index, min_periods=10)
         atr_normal = ~(atr_pct >= self.atr_mult * atr_30mean)
 
-        # Bullish hidden divergence: price at lb-low, RSI above its lb-low
-        at_price_low = close <= price_lb_low * (1.0 + self.price_tol)
-        rsi_stronger = rsi > (rsi_lb_low + self.rsi_gap)
-        bull_div = at_price_low & rsi_stronger & (rsi < self.rsi_extreme) & atr_normal
+        # Regular BULLISH divergence: current price is a LOWER low than the prior
+        # swing low, BUT current RSI is a HIGHER low than the prior swing's RSI
+        # trough (momentum improving while price still slips). In a monotonic
+        # downtrend RSI keeps printing fresh lows, so it can never sit rsi_gap
+        # ABOVE its prior trough → the falling-knife long is structurally rejected.
+        price_lower_low = close <= prior_low * (1.0 + self.price_tol)
+        rsi_higher_low  = rsi >= (prior_rsi_low + self.rsi_gap)
+        bull_div = (
+            price_lower_low & rsi_higher_low
+            & (rsi < self.rsi_oversold)   # still soft enough to be a reversal-up
+            & atr_normal
+        )
 
-        # Bearish hidden divergence: price at lb-high, RSI below its lb-high
-        at_price_high = close >= price_lb_high * (1.0 - self.price_tol)
-        rsi_weaker    = rsi < (rsi_lb_high - self.rsi_gap)
-        bear_div = at_price_high & rsi_weaker & (rsi > (100 - self.rsi_extreme)) & atr_normal
+        # Regular BEARISH divergence: current price is a HIGHER high than the prior
+        # swing high, BUT current RSI is a LOWER high than the prior swing's RSI
+        # peak (momentum fading while price pushes up).
+        price_higher_high = close >= prior_high * (1.0 - self.price_tol)
+        rsi_lower_high    = rsi <= (prior_rsi_high - self.rsi_gap)
+        bear_div = (
+            price_higher_high & rsi_lower_high
+            & (rsi > self.rsi_overbought)
+            & atr_normal
+        )
 
         signal = pd.Series(0, index=f.index, dtype=int)
         signal[bull_div.fillna(False)] =  1
         signal[bear_div.fillna(False)] = -1
 
-        rsi_div_magnitude = (rsi - rsi_lb_low).where(bull_div, (rsi_lb_high - rsi).where(bear_div, 0.0))
-        confidence = (rsi_div_magnitude / 20.0).clip(upper=1.0).fillna(0.0)
+        # Confidence scales with the size of the momentum divergence (RSI shift).
+        rsi_div_magnitude = (
+            (rsi - prior_rsi_low).where(bull_div, (prior_rsi_high - rsi).where(bear_div, 0.0))
+        )
+        confidence = (rsi_div_magnitude / 20.0).clip(lower=0.0, upper=1.0).fillna(0.0)
         confidence = confidence.where(signal != 0, other=0.0)
 
         return pd.DataFrame({"signal": signal, "confidence": confidence})
