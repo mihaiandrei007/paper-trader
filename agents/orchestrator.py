@@ -21,7 +21,9 @@
 
 from __future__ import annotations
 
+import sys
 import time
+import traceback
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
@@ -37,6 +39,20 @@ from agents.portfolio    import PortfolioAgent
 from agents.risk         import RiskConfig, RiskManagementAgent, MarketState
 from agents.signal_agent import SignalAgent, SMACrossoverStrategy
 from config.settings     import Settings
+
+
+# ── Errors ─────────────────────────────────────────────────────────────────────
+
+class TooManyBarFailuresError(RuntimeError):
+    """
+    Raised when `max_consecutive_bar_failures` bars fail back-to-back.
+
+    H1 design: individual bad bars are caught and skipped so one glitch cannot
+    kill a long run — but a long *unbroken* streak of failures means the run is
+    structurally broken (bad data feed, mis-wired agent, …) and continuing would
+    only manufacture a meaningless result. We abort LOUDLY instead of silently
+    producing junk. Accumulated logs are still flushed before this propagates.
+    """
 
 
 # ── Run Configuration ─────────────────────────────────────────────────────────
@@ -74,6 +90,15 @@ class RunConfig:
     log_dir:  str   = "logs"
     verbose:  bool  = True
 
+    # ── Resilience (H1) ───────────────────────────────────────────────────────
+    # A single bad bar (e.g. one agent raising on malformed data) must NOT kill
+    # the whole run or lose accumulated logs. Failed bars are caught, logged and
+    # skipped — but we abort LOUDLY once too many bars fail *in a row* so a
+    # genuinely broken run never masquerades as a real one.
+    max_consecutive_bar_failures: int   = 10
+    # Periodically flush in-memory logs so a later hard crash cannot lose them.
+    log_flush_interval_bars:      int   = 200   # 0 disables periodic flush
+
     # ── Live mode only ────────────────────────────────────────────────────────
     live_bar_interval: float            = 60.0   # seconds to sleep when no new bar
 
@@ -109,6 +134,12 @@ class OrchestratorAgent:
         self._bar_count: int                              = 0
         # Orders sized on bar T execute on bar T+1 (no same-bar lookahead).
         self._pending_orders: list                        = []
+        # ── Resilience counters (H1) ──────────────────────────────────────────
+        # Bars where the pipeline raised and was skipped (run kept going).
+        self._skipped_bars:            int                = 0
+        # Consecutive failures since the last successful bar — drives the
+        # loud-abort circuit breaker so a wholly-broken run never looks real.
+        self._consecutive_failures:    int                = 0
 
     # ── Public interface ──────────────────────────────────────────────────────
 
@@ -120,8 +151,15 @@ class OrchestratorAgent:
         self._build(config)
         self._print(config, "Starting backtest …")
 
-        while self._mda.has_next():
-            self._step()
+        # H1: never let a single bad bar kill the run or lose accumulated logs.
+        # The loop body is resilient (see _step_resilient); the finally below is
+        # the last-resort guarantee that in-memory logs are flushed even if the
+        # circuit breaker aborts or an unexpected error escapes the wrapper.
+        try:
+            while self._mda.has_next():
+                self._step_resilient(config)
+        finally:
+            self._flush_logs_safely(config)
 
         return self._finish(config)
 
@@ -135,11 +173,17 @@ class OrchestratorAgent:
         self._stop = False
         self._print(config, "Starting live paper trading … (call stop() to halt)")
 
-        while not self._stop:
-            if self._mda.has_next():
-                self._step()
-            else:
-                time.sleep(config.live_bar_interval)
+        # H1: a live run must survive transient bad bars and must not lose its
+        # in-memory logs on an unrecoverable error. The finally guarantees a
+        # flush whether we exit via stop(), the circuit breaker, or an escape.
+        try:
+            while not self._stop:
+                if self._mda.has_next():
+                    self._step_resilient(config)
+                else:
+                    time.sleep(config.live_bar_interval)
+        finally:
+            self._flush_logs_safely(config)
 
         self._finish(config)
 
@@ -209,6 +253,8 @@ class OrchestratorAgent:
         self._logger    = LoggingAgent(log_dir=config.log_dir)
         self._bar_count = 0
         self._pending_orders = []   # reset the one-bar execution-delay buffer
+        self._skipped_bars = 0
+        self._consecutive_failures = 0
 
     def _finish(self, config: RunConfig) -> MetricsReport:
         """Save logs, compute and (optionally) print the metrics report."""
@@ -216,6 +262,14 @@ class OrchestratorAgent:
         report = MetricsAgent(config.risk_free_rate).compute_all(self._portfolio)
         if config.verbose:
             self._print(config, f"Completed {self._bar_count} bars.")
+            if self._skipped_bars:
+                # Surface skipped bars so a degraded run is never silently
+                # presented as a clean one (H1).
+                self._print(
+                    config,
+                    f"WARNING: {self._skipped_bars} bar(s) failed and were "
+                    f"skipped during this run.",
+                )
             print(MetricsAgent(config.risk_free_rate).to_summary(report))
         return report
 
@@ -259,6 +313,114 @@ class OrchestratorAgent:
         self._bar_count += 1
         if self._bar_count % 50 == 0:
             self._print_progress(ts)
+
+    # ── Internal: resilience wrapper (H1) ─────────────────────────────────────
+
+    def _step_resilient(self, config: RunConfig) -> None:
+        """
+        Run one bar via _step() but never let a single bad bar kill the run.
+
+        On an exception inside the pipeline:
+          • the bar's timestamp/index + the exception are LOGGED with detail
+            (no bare `except: pass` — the failure is always surfaced);
+          • the bar is counted as skipped and the loop continues;
+          • the C1 one-bar pending_orders delay is kept intact: we DROP the
+            failed bar's would-be orders so a partially-built or stale order set
+            can never leak into the next bar (self._pending_orders is reset to
+            []), rather than letting whatever half-mutated value _step left
+            behind survive into the following bar;
+          • a run that fails `max_consecutive_bar_failures` bars in a row aborts
+            LOUDLY (TooManyBarFailuresError) so a structurally broken run never
+            silently produces a meaningless result. Logs are flushed first.
+
+        Periodically flushes in-memory logs (log_flush_interval_bars) so a later
+        hard crash cannot lose everything accumulated so far.
+        """
+        # Snapshot the one-bar-delay state BEFORE _step mutates it. If the bar
+        # fails mid-pipeline (possibly after _step already executed the prior
+        # bar's orders but before it set this bar's fresh orders), we restore a
+        # clean state so the C1 semantics are never corrupted.
+        pending_before = list(self._pending_orders)
+
+        try:
+            self._step()
+        except TooManyBarFailuresError:
+            # Already-loud abort raised from within — never swallow it.
+            raise
+        except BaseException as exc:  # noqa: BLE001 — caught, logged, re-surfaced
+            self._handle_bar_failure(config, pending_before, exc)
+            return
+
+        # Success → the streak resets.
+        self._consecutive_failures = 0
+
+        # Periodic flush so a hard crash later cannot lose accumulated logs.
+        interval = config.log_flush_interval_bars
+        if interval and self._bar_count % interval == 0:
+            self._flush_logs_safely(config)
+
+    def _handle_bar_failure(
+        self,
+        config:          RunConfig,
+        pending_before:  list,
+        exc:             BaseException,
+    ) -> None:
+        """Log a failed bar, preserve C1 state, and trip the breaker if needed."""
+        self._skipped_bars += 1
+        self._consecutive_failures += 1
+
+        # Best-effort bar context for the log line. next_step() may have
+        # advanced before raising, so report the bar number we were on.
+        bar_no = self._bar_count + 1
+        detail = "%s: %s" % (type(exc).__name__, exc)
+        msg = (
+            "[Orchestrator] H1: bar #%d FAILED and was SKIPPED "
+            "(skipped=%d, consecutive=%d/%d): %s"
+            % (bar_no, self._skipped_bars, self._consecutive_failures,
+               config.max_consecutive_bar_failures, detail)
+        )
+        # Surface with a full traceback to stderr — never a silent swallow.
+        print(msg, file=sys.stderr)
+        traceback.print_exception(type(exc), exc, exc.__traceback__, file=sys.stderr)
+
+        # C1 integrity: drop this bar's would-be orders. _step assigns
+        # self._pending_orders = orders only at its very last pipeline step; a
+        # failure earlier leaves either the previous bar's still-pending orders
+        # (already executed this bar by _step) or a half-built set. Either way
+        # the correct post-bar state is "nothing queued from a bar that never
+        # completed", so we clear it. We do NOT re-queue pending_before: those
+        # orders were already consumed by this bar's execution step.
+        self._pending_orders = []
+
+        # Loud abort: too many consecutive failures means the run is broken.
+        if self._consecutive_failures >= config.max_consecutive_bar_failures:
+            self._flush_logs_safely(config)
+            raise TooManyBarFailuresError(
+                "Aborting run: %d consecutive bar failures "
+                "(threshold=%d, total skipped=%d). Last error: %s"
+                % (self._consecutive_failures,
+                   config.max_consecutive_bar_failures,
+                   self._skipped_bars, detail)
+            )
+
+    def _flush_logs_safely(self, config: RunConfig) -> None:
+        """
+        Flush in-memory logs to disk, swallowing only *flush* errors (logged) so
+        a save failure can't mask the original problem or crash the finally.
+        """
+        if self._logger is None:
+            return
+        try:
+            self._logger.save()
+        except BaseException as exc:  # noqa: BLE001 — logged, not silent
+            print(
+                "[Orchestrator] H1: WARNING — failed to flush logs: %s: %s"
+                % (type(exc).__name__, exc),
+                file=sys.stderr,
+            )
+            traceback.print_exception(
+                type(exc), exc, exc.__traceback__, file=sys.stderr
+            )
 
     # ── Internal: console output ──────────────────────────────────────────────
 
