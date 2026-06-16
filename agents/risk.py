@@ -58,6 +58,19 @@ class RiskConfig:
     stop_loss_atr_mult: float = 0.0    # exit when price moves this many ATRs against the anchor
     trailing_stop:      bool  = True   # True: anchor follows best close since entry; False: anchor = entry
 
+    # ── "Trades directly better" features (2026-06-16) — all opt-in / OFF by default ──
+    # Vol-targeted inverse-vol sizing: 0 = off (legacy ATR/fixed sizing). >0 = target
+    # this annualized portfolio vol; each position is sized inversely to its own vol.
+    vol_target_annual:   float = 0.0
+    vol_floor:           float = 0.005   # min per-symbol daily vol (caps inverse on ~0-vol names)
+    # Cost-aware entry gate: skip new entries whose expected edge can't clear cost.
+    cost_aware:          bool  = False
+    round_trip_cost_pct: float = 0.003   # est. round-trip cost (commission + slippage, both ways)
+    cost_edge_multiple:  float = 1.0     # require expected_edge >= this * round_trip_cost
+    # Hysteresis deadband (None -> min_confidence -> no deadband). enter > exit reduces churn.
+    enter_confidence:    Optional[float] = None
+    exit_confidence:     Optional[float] = None
+
     @classmethod
     def from_yaml(cls, path: str | Path) -> "RiskConfig":
         """Load config from YAML. Requires pyyaml: pip install pyyaml."""
@@ -84,6 +97,13 @@ class RiskConfig:
             min_atr_pct            = fi.get("min_atr_pct",            cls.min_atr_pct),
             stop_loss_atr_mult     = st.get("atr_mult",                cls.stop_loss_atr_mult),
             trailing_stop          = st.get("trailing",                cls.trailing_stop),
+            vol_target_annual      = s.get("vol_target_annual",        cls.vol_target_annual),
+            vol_floor              = s.get("vol_floor",                cls.vol_floor),
+            cost_aware             = fi.get("cost_aware",              cls.cost_aware),
+            round_trip_cost_pct    = fi.get("round_trip_cost_pct",     cls.round_trip_cost_pct),
+            cost_edge_multiple     = fi.get("cost_edge_multiple",      cls.cost_edge_multiple),
+            enter_confidence       = fi.get("enter_confidence",        cls.enter_confidence),
+            exit_confidence        = fi.get("exit_confidence",         cls.exit_confidence),
         )
 
     @classmethod
@@ -450,9 +470,24 @@ class RiskManagementAgent:
             dtype=float, index=idx,
         )
 
-        # Rule 1: drop flat and low-confidence
-        keep  = signals_df["signal"] != 0
-        keep &= signals_df["confidence"] >= cfg.min_confidence
+        # Rule 1: drop flat; confidence gate WITH hysteresis (2026-06-16).
+        # A new entry from flat needs enter_confidence; a signal OPPOSING an existing
+        # position (a close/flip) needs exit_confidence; an add to a same-direction
+        # position uses min_confidence (the re-entry guard caps it anyway). enter/exit
+        # default to min_confidence -> no deadband -> legacy behavior preserved.
+        keep = signals_df["signal"] != 0
+        enter_conf = cfg.enter_confidence if cfg.enter_confidence is not None else cfg.min_confidence
+        exit_conf  = cfg.exit_confidence  if cfg.exit_confidence  is not None else cfg.min_confidence
+        _sig  = signals_df["signal"]
+        _conf = signals_df["confidence"]
+        _flat     = existing_qty == 0
+        _opposing = ((_sig == 1) & (existing_qty < 0)) | ((_sig == -1) & (existing_qty > 0))
+        _same_dir = ((_sig == 1) & (existing_qty > 0)) | ((_sig == -1) & (existing_qty < 0))
+        keep &= (
+            (_flat & (_conf >= enter_conf))
+            | (_opposing & (_conf >= exit_conf))
+            | (_same_dir & (_conf >= cfg.min_confidence))
+        )
 
         # Rule 2: long-only — a short signal is only valid when closing a long.
         # Defensive: block shorts entirely when existing_qty <= 0 (flat OR already
@@ -496,6 +531,17 @@ class RiskManagementAgent:
         )
         keep &= ~(same_dir & at_max)
 
+        # Rule 6: cost-aware entry gate (2026-06-16) -- drop NEW entries whose expected
+        # edge (confidence * atr_pct) can't clear the round-trip cost hurdle. Exits and
+        # same-direction adds are never gated. OFF unless cfg.cost_aware.
+        if cfg.cost_aware and "atr" in market_state.features.columns:
+            c6        = market_state.prices["close"].reindex(idx).replace(0, np.nan)
+            apct6     = (market_state.features["atr"].reindex(idx) / c6).fillna(0.0)
+            exp_edge  = signals_df["confidence"] * apct6
+            hurdle    = cfg.cost_edge_multiple * cfg.round_trip_cost_pct
+            new_entry = (existing_qty == 0) & (signals_df["signal"] != 0)
+            keep     &= ~(new_entry & (exp_edge < hurdle))
+
         return signals_df[keep].copy()
 
     # ── Internal: position sizing (fully vectorized) ──────────────────────────
@@ -518,7 +564,18 @@ class RiskManagementAgent:
         close       = prices["close"].reindex(candidates.index)
         risk_amount = equity * cfg.risk_per_trade_pct
 
-        if cfg.sizing_method == "atr":
+        if cfg.vol_target_annual and cfg.vol_target_annual > 0:
+            # Vol-targeted, inverse-vol sizing (2026-06-16): notional inversely
+            # proportional to each symbol's vol -> equal risk contribution, scaled so
+            # the book targets `vol_target_annual` (correlation ignored -- a robust
+            # approximation). vol_floor caps the inverse on ~0-vol symbols.
+            atr   = features["atr"].reindex(candidates.index)
+            sigma = (atr / close.replace(0, np.nan)).clip(lower=cfg.vol_floor).fillna(cfg.vol_floor)
+            std_target_daily = cfg.vol_target_annual / np.sqrt(252.0)
+            risk_budget      = std_target_daily / np.sqrt(max(1, cfg.max_open_positions))
+            notional         = (risk_budget / sigma) * equity
+            qty              = (notional / close.replace(0, np.nan)).fillna(0.0)
+        elif cfg.sizing_method == "atr":
             atr           = features["atr"].reindex(candidates.index)
             # Floor: at least 0.3% of close price as stop distance.
             # Without this, ATR ≈ 0.001 on a 100 EUR stock → qty = 50,000 shares (5M EUR).

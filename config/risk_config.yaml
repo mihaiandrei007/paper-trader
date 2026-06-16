@@ -15,6 +15,13 @@ sizing:
   # A value of 2.0 means the theoretical stop is 2 × ATR below entry
   atr_multiplier: 2.0
 
+  # ── Volatility-targeted sizing (2026-06-16, OFF by default) ──
+  # 0.0 = legacy ATR sizing above. Set >0 (e.g. 0.12 = 12% annualized) to size each
+  # position INVERSELY to its own volatility so all contribute EQUAL risk and the book
+  # targets this annualized vol. Recommended for real money (steadier risk, lower drawdown).
+  vol_target_annual: 0.0
+  vol_floor: 0.005              # min per-symbol daily vol (caps size on ~0-vol names)
+
 limits:
   # Maximum value of any single position as a fraction of total equity
   max_position_pct: 0.05        # 5% — hard cap per symbol
@@ -49,3 +56,17 @@ filters:
   # Minimum ATR as a fraction of price — filters out stale or illiquid symbols
   # ATR/price < this value → symbol is too quiet to size meaningfully
   min_atr_pct: 0.002            # 0.2% of price
+
+  # ── Cost-aware entry gate (2026-06-16, OFF by default) ──
+  # When true, a NEW entry is taken only if expected edge (confidence × ATR/price)
+  # >= cost_edge_multiple × round_trip_cost_pct. Kills marginal trades that just bleed
+  # commissions — recommended for a small real-money account. Exits are never gated.
+  cost_aware: false
+  round_trip_cost_pct: 0.003    # est. round-trip cost (commission + slippage, both ways)
+  cost_edge_multiple: 1.0       # edge must be at least this multiple of the cost
+
+  # ── Hysteresis deadband (2026-06-16, OFF by default) ──
+  # Leave both null to use min_confidence (no deadband). Set enter > exit to cut churn:
+  # open only on strong conviction, hold through weak opposing signals.
+  enter_confidence: null        # e.g. 0.60 — min confidence to OPEN a new position
+  exit_confidence: null         # e.g. 0.40 — min opposing confidence to CLOSE/flip
