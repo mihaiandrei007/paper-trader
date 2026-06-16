@@ -40,24 +40,29 @@ class AgreementGatingEnsemble:
     """
 
     AGGREGATION_MODES = ("flat", "use_ga", "use_ppo")
+    ONE_SIDED_MODES   = ("flat", "pass")
 
     def __init__(
         self,
         ppo_policy:           Any,                # SB3PolicyAgent
         ga_signal_agent:      Any,                # SignalAgent
         on_disagreement:      str   = "flat",
+        on_one_sided:         str   = "flat",     # H12: one member fires, other flat
         ppo_min_confidence:   float = 0.10,       # below this, treat PPO signal as flat
         ga_min_confidence:    float = 0.10,
         size_aggregation:     str   = "min",      # "min", "mean", "ppo", "ga"
     ) -> None:
         if on_disagreement not in self.AGGREGATION_MODES:
             raise ValueError(f"on_disagreement must be one of {self.AGGREGATION_MODES}")
+        if on_one_sided not in self.ONE_SIDED_MODES:
+            raise ValueError(f"on_one_sided must be one of {self.ONE_SIDED_MODES}")
         if size_aggregation not in ("min", "mean", "ppo", "ga"):
             raise ValueError(f"size_aggregation must be one of (min, mean, ppo, ga)")
 
         self._ppo               = ppo_policy
         self._ga                = ga_signal_agent
         self._on_disagreement   = on_disagreement
+        self._on_one_sided      = on_one_sided
         self._ppo_min_conf      = ppo_min_confidence
         self._ga_min_conf       = ga_min_confidence
         self._size_aggregation  = size_aggregation
@@ -142,15 +147,23 @@ class AgreementGatingEnsemble:
             self._stats["flat_due_to_disagreement"] += int(disagree.sum())
 
         # ── Case 3: ONE-SIDED — only PPO or only GA fired ─────────────────
-        # Take whichever is active; this preserves edge from either policy on
-        # symbols where the other had no opinion.
-        out_signal     = out_signal.where(~ppo_only, ppo_s)
-        out_confidence = out_confidence.where(~ppo_only, ppo_sig["confidence"])
+        # H12 fix: a one-sided signal is NOT agreement. The ensemble's contract
+        # (see module docstring) is to floor live performance at GA level by
+        # trading only when both members back the same direction; passing a lone
+        # firing policy through voids that safety net. PPO has no dead-zone
+        # (action>=0 -> +1) while the GA often returns 0, so one-sided cases are
+        # common — leaking them silently bypasses the gate. Default to FLAT
+        # (no position). `on_one_sided="pass"` restores legacy pass-through as
+        # an explicit opt-in for callers who knowingly want either-policy edge.
         self._stats["ppo_only_used"] += int(ppo_only.sum())
+        self._stats["ga_only_used"]  += int(ga_only.sum())
 
-        out_signal     = out_signal.where(~ga_only, ga_s)
-        out_confidence = out_confidence.where(~ga_only, ga_sig["confidence"])
-        self._stats["ga_only_used"] += int(ga_only.sum())
+        if self._on_one_sided == "pass":
+            out_signal     = out_signal.where(~ppo_only, ppo_s)
+            out_confidence = out_confidence.where(~ppo_only, ppo_sig["confidence"])
+            out_signal     = out_signal.where(~ga_only, ga_s)
+            out_confidence = out_confidence.where(~ga_only, ga_sig["confidence"])
+        # else "flat": leave one-sided symbols at the default (signal=0, conf=0).
 
         return pd.DataFrame({
             "signal":     out_signal,
