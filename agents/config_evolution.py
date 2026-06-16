@@ -36,6 +36,14 @@ TOURNAMENT_K    = 3     # tournament selection size
 REPLACE_EVERY   = 10    # was 20 — fire more often so good configs surface faster
 N_REPLACE       = 8     # was 5  — replace more bottom slots per generation
 
+# Sentinel fitness for a never-evaluated individual. Using -inf (NOT 0.0) is the
+# H7 fix: scores are zero-centred (score - scenario_baseline), so a fresh 0.0 used
+# to read as "scenario-average" and outrank a genuinely-tested-but-below-average
+# config. -inf guarantees an untested individual never outranks an evaluated one
+# in selection, best_config, or the cull. Selection/best filter to evals>0 and
+# only fall back to the untested set when nothing has been evaluated yet.
+UNEVALUATED_FITNESS = float("-inf")
+
 # Adaptive mutation sigma schedule: wide early, fine-tune late.
 # Index = evaluation milestone; value = sigma as fraction of param range.
 MUTATION_SIGMA_SCHEDULE: list[tuple[int, float]] = [
@@ -56,8 +64,9 @@ def _get_mutation_sigma(evals: int) -> float:
 
 @dataclass
 class Individual:
+    # Fresh individuals start UNEVALUATED (-inf), never 0.0 — see H7 / UNEVALUATED_FITNESS.
     params:  dict
-    score:   float = 0.0
+    score:   float = UNEVALUATED_FITNESS
     evals:   int   = 0
 
 
@@ -116,9 +125,14 @@ class ConfigEvolutionAgent:
 
             for ind in self._pop:
                 if ind.params == params:
-                    # Exponential moving average to smooth noisy episode scores
-                    alpha = min(1.0 / (ind.evals + 1), 0.5)  # cap at 50% so no single episode dominates
-                    ind.score = (1 - alpha) * ind.score + alpha * normalised_score
+                    if ind.evals == 0:
+                        # First trial: replace the -inf sentinel outright. An EMA
+                        # against -inf would produce NaN, so seed directly.
+                        ind.score = normalised_score
+                    else:
+                        # Exponential moving average to smooth noisy episode scores
+                        alpha = min(1.0 / (ind.evals + 1), 0.5)  # cap at 50% so no single episode dominates
+                        ind.score = (1 - alpha) * ind.score + alpha * normalised_score
                     ind.evals += 1
                     break
             self._evals += 1
@@ -127,9 +141,16 @@ class ConfigEvolutionAgent:
                 self._save()
 
     def best_config(self) -> dict:
-        """Return the highest-scoring config found so far."""
+        """Return the highest-scoring EVALUATED config found so far.
+
+        H7: only individuals with evals>0 are eligible — an untested individual
+        (score == -inf sentinel) must never be reported as "best". If nothing has
+        been evaluated yet, fall back to the full population so the call is total.
+        """
         with self._lock:
-            best = max(self._pop, key=lambda x: x.score)
+            evaluated = [ind for ind in self._pop if ind.evals > 0]
+            pool = evaluated if evaluated else self._pop
+            best = max(pool, key=lambda x: x.score)
             return dict(best.params)
 
     def inject_config(self, params: dict, score: float = 0.0) -> None:
@@ -167,11 +188,11 @@ class ConfigEvolutionAgent:
         self._init_population()
 
     def _init_population(self) -> None:
-        """Seed population with diverse random configs."""
+        """Seed population with diverse random configs (all UNEVALUATED)."""
         self._pop = []
         for _ in range(POPULATION_SIZE):
             p = self._random_params()
-            self._pop.append(Individual(params=p, score=0.0, evals=0))
+            self._pop.append(Individual(params=p, score=UNEVALUATED_FITNESS, evals=0))
 
     def _random_params(self) -> dict:
         p: dict = {}
@@ -223,15 +244,40 @@ class ConfigEvolutionAgent:
                 p[key] = int(round(val)) if is_int else round(val, 4)
 
     def _tournament_select(self) -> Individual:
-        candidates = self._rng.choice(len(self._pop), size=TOURNAMENT_K, replace=False)
-        return max((self._pop[i] for i in candidates), key=lambda x: x.score)
+        """Tournament selection restricted to EVALUATED individuals (H7).
+
+        We draw the tournament from individuals with evals>0 so an untested
+        config (score == -inf) can never win a parent slot purely on its seed.
+        If fewer than TOURNAMENT_K have been evaluated, we top up from the rest
+        so the draw is always well-defined; the -inf sentinel still guarantees an
+        evaluated contestant beats any unevaluated one that gets pulled in.
+        """
+        evaluated = [i for i, ind in enumerate(self._pop) if ind.evals > 0]
+        if len(evaluated) >= TOURNAMENT_K:
+            pool = evaluated
+        else:
+            others = [i for i in range(len(self._pop)) if i not in evaluated]
+            self._rng.shuffle(others)
+            pool = evaluated + others[: TOURNAMENT_K - len(evaluated)]
+        k = min(TOURNAMENT_K, len(pool))
+        candidates = self._rng.choice(pool, size=k, replace=False)
+        return max((self._pop[int(i)] for i in candidates), key=lambda x: x.score)
 
     def _evolve_step(self) -> None:
         """
         Replace bottom 5 with mutated tournament winners.
         If population has converged (scores clustered), do a diversity shakeup:
         replace bottom 8 with completely random configs to escape the local minimum.
+
+        H7 gate: do NOT promote or cull anyone until EVERY individual has had at
+        least one trial. With REPLACE_EVERY (10) < POPULATION_SIZE (20) the first
+        trigger would otherwise sort/cull individuals (indices ~10..19) that have
+        never been tested — ranking them purely by the -inf seed. We wait until
+        min(evals) >= 1 so the cull is based on real fitness, not seeds.
         """
+        if any(ind.evals == 0 for ind in self._pop):
+            return   # population not fully evaluated yet — defer evolution
+
         sorted_pop = sorted(self._pop, key=lambda x: x.score)
         evaluated  = [ind for ind in sorted_pop if ind.evals >= 3]
 
@@ -251,10 +297,12 @@ class ConfigEvolutionAgent:
             # Shakeup: inject 3 random configs to inject diversity without destroying good work.
             # Remaining bottom slots get mutated tournament winners as normal.
             for i in range(3):
-                sorted_pop[i] = Individual(params=self._random_params(), score=0.0, evals=0)
+                sorted_pop[i] = Individual(params=self._random_params(),
+                                           score=UNEVALUATED_FITNESS, evals=0)
             for i in range(3, N_REPLACE):
                 parent = self._tournament_select()
-                sorted_pop[i] = Individual(params=self._mutate(parent.params), score=0.0, evals=0)
+                sorted_pop[i] = Individual(params=self._mutate(parent.params),
+                                           score=UNEVALUATED_FITNESS, evals=0)
         else:
             # Replace bottom N_REPLACE slots.
             # 40% of slots use crossover + light mutation (combines good features from two parents);
@@ -268,7 +316,8 @@ class ConfigEvolutionAgent:
                     child_params = self._mutate(child_params)   # light perturbation after crossover
                 else:
                     child_params = self._mutate(p1.params)
-                sorted_pop[i] = Individual(params=child_params, score=0.0, evals=0)
+                sorted_pop[i] = Individual(params=child_params,
+                                           score=UNEVALUATED_FITNESS, evals=0)
 
         # Restore hall of fame in top 3 slots (overwrite whatever ended up there)
         sorted_pop[-3:] = hall_of_fame
