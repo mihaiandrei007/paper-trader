@@ -37,6 +37,7 @@ from agents.market_data import MarketDataAgent
 from agents.portfolio import PortfolioAgent
 from agents.risk import MarketState, RiskConfig, RiskManagementAgent
 from config.settings import Settings
+from agents.performance import MetricsAgent
 from scripts.backtest_compare import (
     UNIVERSE, INITIAL_CASH, build_ga_signal_agent, BuyAndHoldPolicy,
 )
@@ -333,9 +334,11 @@ def run_window(
     eq_arr = eq.values.astype(float)
     initial, final = eq_arr[0], eq_arr[-1]
     total_return = (final - initial) / initial
-    rets = np.diff(eq_arr) / eq_arr[:-1]
-    sharpe = ((rets.mean() / rets.std()) * np.sqrt(252)) \
-        if (len(rets) > 1 and rets.std() > 1e-12) else 0.0
+    # H5 consistency: the gate's per-window Sharpe uses the ONE canonical convention
+    # (MetricsAgent._sharpe: excess-return vs rf, sample std ddof=1, annualized) so the
+    # kill-criterion verdict agrees with every other Sharpe in the engine -- NOT the old
+    # ad-hoc rf=0 / hardcoded-252 formula. rf=0.03 = engine default (config.risk_free_rate).
+    sharpe = MetricsAgent(0.03)._sharpe(eq_arr)
     running_max = np.maximum.accumulate(eq_arr)
     max_dd = float(((running_max - eq_arr) / running_max).max()) if len(eq_arr) else 0.0
     closed = portfolio.closed_trades
