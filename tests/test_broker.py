@@ -115,18 +115,26 @@ def test_ac_nan_volatility_falls_back():
 @pytest.mark.parametrize(
     "trend,direction,expect_more",
     [
-        ( 0.015, Direction.LONG,  True),   # buy rising  → chase
-        ( 0.015, Direction.SHORT, False),  # sell rising → favorable
-        (-0.015, Direction.LONG,  False),  # buy falling → favorable
-        (-0.015, Direction.SHORT, True),   # sell falling→ chase
+        ( 0.015, Direction.LONG,  True),   # buy gap-up   → chase
+        ( 0.015, Direction.SHORT, False),  # sell gap-up  → favorable
+        (-0.015, Direction.LONG,  False),  # buy gap-down → favorable
+        (-0.015, Direction.SHORT, True),   # sell gap-down→ chase
     ],
 )
 def test_asymmetric_all_four_cases(trend, direction, expect_more):
-    """Each (direction, trend) combo scales slippage in the correct direction."""
+    """Each (direction, trend) combo scales slippage in the correct direction.
+
+    H2 fix: directional pressure is the OPENING GAP (open vs prev_close), which
+    is knowable at the fill instant — NOT the fill bar's own (close-open) move,
+    which is future info at the open. `trend` is therefore expressed as a
+    prev_close→open gap; the fill bar's own close is left at the open to prove
+    it is never read.
+    """
     base = FixedBpsSlippage(bps=10)
     asym = AsymmetricSlippage(base, asymmetry_ratio=1.25)
-    close = 100.0 * (1.0 + trend)
-    bar = _bar(open_=100.0, close=close, high=max(100.0, close) + 0.1, low=min(100.0, close) - 0.1)
+    prev_close = 100.0 / (1.0 + trend)   # open=100 gaps by `trend` from prev_close
+    bar = _bar(open_=100.0, close=100.0, high=100.5, low=99.5)
+    bar["prev_close"] = prev_close
     fp_base = base.apply(100.0, direction, 10, bar)
     fp_asym = asym.apply(100.0, direction, 10, bar)
 
@@ -158,19 +166,22 @@ def test_asymmetric_signal_survives_zero_base_slip():
     base = ZeroSlip()
     asym = AsymmetricSlippage(base, asymmetry_ratio=1.25)
 
-    # Rising bar (+1% trend): buy is against-trend (chase), sell is with-trend
-    rising  = _bar(open_=100.0, close=101.0, high=101.5, low=99.5)
+    # Gap-up (+1%): buy is against-pressure (chase), sell is with-pressure.
+    # Pressure is the OPENING GAP (prev_close→open), not the fill bar's close.
+    rising  = _bar(open_=100.0, close=100.0, high=101.5, low=99.5)
+    rising["prev_close"] = 100.0 / 1.01   # open=100 is ~+1% above prev_close
     fp_buy  = asym.apply(100.0, Direction.LONG,  10, rising)
     fp_sell = asym.apply(100.0, Direction.SHORT, 10, rising)
-    assert fp_buy  > 100.0       # buy-rising: chase cost, fill above ref
-    assert fp_sell == pytest.approx(100.0, abs=1e-9)   # sell-rising: best-case, at ref
+    assert fp_buy  > 100.0       # buy gap-up: chase cost, fill above ref
+    assert fp_sell == pytest.approx(100.0, abs=1e-9)   # sell gap-up: best-case, at ref
 
-    # Falling bar (-1%): buy is with-trend (favorable), sell is against-trend (chase)
-    falling  = _bar(open_=100.0, close=99.0, high=100.5, low=98.5)
+    # Gap-down (-1%): buy is with-pressure (favorable), sell is against-pressure.
+    falling  = _bar(open_=100.0, close=100.0, high=100.5, low=98.5)
+    falling["prev_close"] = 100.0 / 0.99   # open=100 is ~-1% below prev_close
     fp_buy2  = asym.apply(100.0, Direction.LONG,  10, falling)
     fp_sell2 = asym.apply(100.0, Direction.SHORT, 10, falling)
-    assert fp_buy2  == pytest.approx(100.0, abs=1e-9)   # buy-falling: best-case, at ref
-    assert fp_sell2 < 100.0      # sell-falling: chase cost, fill below ref
+    assert fp_buy2  == pytest.approx(100.0, abs=1e-9)   # buy gap-down: best-case, at ref
+    assert fp_sell2 < 100.0      # sell gap-down: chase cost, fill below ref
 
 
 def test_asymmetric_rejects_ratio_below_one():

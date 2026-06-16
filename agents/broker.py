@@ -48,18 +48,32 @@ def _direction_sign(direction: Direction) -> int:
     return 0
 
 
-def _bar_trend(bar: pd.Series) -> float:
+def _open_gap(bar: pd.Series) -> float:
     """
-    Return bar trend as (close - open) / open.
-    Positive = rising bar, negative = falling bar. NaN-safe.
-    Used by asymmetric slippage to detect directional pressure.
+    Return the OPENING GAP as (open - prev_close) / prev_close.
+    Positive = gapped up overnight, negative = gapped down. NaN-safe.
+
+    Lookahead fix (H2): asymmetric slippage previously used the FILL bar's own
+    (close - open) / open trend to detect directional pressure. But the fill
+    executes at this bar's OPEN, and the bar's close is *future* information at
+    that instant — so reading it leaked the sign/size of the bar's own return
+    into the fill price. The opening gap (this open vs the PRIOR bar's close) is
+    fully known at the open, so it is a point-in-time-safe directional proxy.
+
+    Requires a `prev_close` column. When it is absent (e.g. the production
+    prices_df carries only OHLCV), this returns 0.0 → no asymmetry, rather than
+    silently falling back to the fill bar's close. We deliberately do NOT read
+    this bar's close/high/low here.
     """
     try:
-        o = float(bar.get("open", 0.0))
-        c = float(bar.get("close", 0.0))
-        if o <= 0 or c != c or o != o:   # NaN-safe
+        o  = float(bar.get("open", 0.0))
+        pc = bar.get("prev_close", None)
+        if pc is None:
             return 0.0
-        return (c - o) / o
+        pc = float(pc)
+        if pc <= 0 or o <= 0 or pc != pc or o != o:   # NaN-safe
+            return 0.0
+        return (o - pc) / pc
     except (TypeError, ValueError):
         return 0.0
 
@@ -132,8 +146,14 @@ class AlmgrenChrissSlippage(SlippageModel):
     impact_bps = eta × sigma_bps × sqrt(participation)
 
       eta           — market impact coefficient (typical retail: 0.1 - 0.5)
-      sigma_bps     — bar's volatility in bps (from bar["volatility"] if present,
-                      else fallback_sigma). 1 sigma ≈ 2% daily = 200 bps.
+      sigma_bps     — a POINT-IN-TIME volatility in bps. We read a pre-bar
+                      estimate that EXCLUDES the fill bar's own realized move
+                      (bar["exec_volatility"], else bar["prev_volatility"]),
+                      else fallback_sigma. 1 sigma ≈ 2% daily = 200 bps.
+                      We deliberately do NOT read bar["volatility"]: in this
+                      project that column is a rolling std computed THROUGH the
+                      current bar's close (market_data.py), i.e. intra-fill-bar
+                      lookahead at the open instant where the order fills (H2).
       participation — order_qty / ADV_proxy (bar volume)
 
     Widely used in academic finance and industry TCA tools. The sqrt scaling
@@ -156,11 +176,21 @@ class AlmgrenChrissSlippage(SlippageModel):
         self._min_bps        = min_bps
 
     def apply(self, price: float, direction: Direction, quantity: float, bar: pd.Series) -> float:
-        # Volatility in fractional terms (not bps). NaN-safe; negative or missing
-        # → fallback. A halted bar with genuine 0 volatility also falls back to
-        # the default (halted bars typically see violent re-opens, so using
-        # fallback is more realistic than zero impact).
-        sigma = float(bar.get("volatility", self._fallback_sigma))
+        # Point-in-time volatility in fractional terms (not bps). NaN-safe;
+        # negative or missing → fallback. We use a PRE-BAR estimate so the fill
+        # price cannot depend on the fill bar's own realized volatility (H2):
+        #   1) bar["exec_volatility"] — an execution-vol input carried in,
+        #      intended to be volatility.shift(1) (excludes the current bar);
+        #   2) bar["prev_volatility"] — an explicit prior-bar value;
+        #   3) fallback_sigma — when neither is supplied (e.g. the production
+        #      prices_df carries only OHLCV).
+        # bar["volatility"] is intentionally NOT consulted: it is a rolling std
+        # computed through this bar's close and would leak intra-fill-bar info.
+        # A halted bar with genuine 0 volatility also falls back to the default
+        # (halted bars typically see violent re-opens, so using fallback is more
+        # realistic than zero impact).
+        sigma = bar.get("exec_volatility", bar.get("prev_volatility", self._fallback_sigma))
+        sigma = float(sigma)
         if sigma != sigma or sigma <= 0:
             sigma = self._fallback_sigma
         sigma_bps = sigma * 10_000         # convert to basis points
@@ -192,14 +222,20 @@ class AsymmetricSlippage(SlippageModel):
     """
     Decorator that adds direction-aware asymmetry to any base slippage model.
 
-    Reality: buying into a rising bar costs more than selling into one, because
-    you're chasing upward momentum. Sells in the same bar benefit from being
-    against the pressure.
+    Reality: buying into upward overnight pressure costs more than selling into
+    it, because you're chasing momentum. Sells in the same direction benefit
+    from being against the pressure.
+
+    Directional pressure is measured by the OPENING GAP (this open vs the prior
+    bar's close), NOT the fill bar's own (close - open) move. The gap is known
+    at the open instant where the order fills; the fill bar's close is future
+    information (see H2 / _open_gap). When no prev_close is available, the model
+    degrades to a pass-through (no asymmetry) rather than peeking at the close.
 
     Two components compose to form the asymmetric fill:
-      1. Multiplicative: scale base_slip by `asymmetry_ratio` (against trend)
-         or by `1/asymmetry_ratio` (with trend).
-      2. Additive: add a bps bias proportional to trend magnitude. This ensures
+      1. Multiplicative: scale base_slip by `asymmetry_ratio` (against the gap)
+         or by `1/asymmetry_ratio` (with the gap).
+      2. Additive: add a bps bias proportional to gap magnitude. This ensures
          the directional signal survives even when base_slip is very small
          (low-vol regimes), so PPO always sees a directional cost gradient.
 
@@ -213,7 +249,7 @@ class AsymmetricSlippage(SlippageModel):
         self,
         base:              SlippageModel,
         asymmetry_ratio:   float = 1.25,
-        trend_threshold:   float = 0.001,   # +/- 0.1% bar move to trigger asymmetry
+        trend_threshold:   float = 0.001,   # +/- 0.1% opening gap to trigger asymmetry
     ) -> None:
         if asymmetry_ratio < 1.0:
             raise ValueError("asymmetry_ratio must be >= 1.0")
@@ -231,18 +267,21 @@ class AsymmetricSlippage(SlippageModel):
         if price <= 0:
             return base_price
 
-        trend = _bar_trend(bar)
+        # Point-in-time-safe directional pressure: the opening gap, NOT the fill
+        # bar's own (close-open) move (which is future info at the open). See H2.
+        trend = _open_gap(bar)
         sign  = _direction_sign(direction)
 
-        # Flat bar or unknown direction → pass-through (no asymmetry)
+        # No/flat gap or unknown direction → pass-through (no asymmetry).
+        # (A bar without a prev_close column yields trend == 0.0 here.)
         if abs(trend) < self._threshold or sign == 0:
             return base_price
 
-        # Direction logic:
-        #   Buys (sign=+1)  in rising bar (trend>0) → against-trend → chase (cost)
-        #   Sells (sign=-1) in rising bar           → with-trend   → favorable
-        #   Buys in falling bar                     → with-trend   → favorable
-        #   Sells in falling bar                    → against-trend → chase (cost)
+        # Direction logic (trend = opening gap):
+        #   Buys (sign=+1)  on a gap-up (trend>0)   → against-pressure → chase (cost)
+        #   Sells (sign=-1) on a gap-up             → with-pressure    → favorable
+        #   Buys on a gap-down                      → with-pressure    → favorable
+        #   Sells on a gap-down                     → against-pressure → chase (cost)
         trade_against_trend = (sign > 0 and trend > 0) or (sign < 0 and trend < 0)
 
         # 1. Multiplicative component — scales the base slippage symmetrically.
